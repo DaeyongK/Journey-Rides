@@ -9,7 +9,7 @@ from discord.ext import commands
 
 from dashboard import refresh_dashboard_for_announcement
 from db import execute, executemany, fetchall, fetchone, row_lock
-from exporter import remove_from_sheets, sync_to_sheets
+from exporter import schedule_resync
 from time_utils import fmt_ride_date, month_ride_dates, parse_month, ride_type_label
 from views import get_school
 from dotenv import load_dotenv
@@ -571,20 +571,6 @@ async def prefill_announcement_drivers(bot, announcement_id, ride_date, content_
             continue
         if not has_saved:
             incomplete.append(member)
-        try:
-            await sync_to_sheets(
-                member=member,
-                announcement_id=announcement_id,
-                school=school,
-                role="driver",
-                seats=seats,
-                phone=phone,
-                info="",
-                count=row["row_num"],
-                content_category=content_category,
-            )
-        except Exception as e:
-            print(f"[availability] sheet sync failed for {user_id}: {e}")
         added += 1
 
     # ── Withdraw drivers that were auto-added but are no longer assigned ──
@@ -599,19 +585,12 @@ async def prefill_announcement_drivers(bot, announcement_id, ride_date, content_
         )
         if not entry:
             continue
-        school, seats, phone, info, row_num = entry
-        member = await _resolve_member(guild, user_id)
-        if member is not None:
-            try:
-                await remove_from_sheets(
-                    member, announcement_id, school, "driver", seats, phone,
-                    info, row_num, content_category,
-                )
-            except Exception as e:
-                print(f"[availability] sheet removal failed for {user_id}: {e}")
         removed += 1
 
     if added or removed:
+        # One background rebuild of the sheet tab from the DB, instead of a
+        # request per driver (those ran back-to-back and stalled the scheduler).
+        schedule_resync(bot, announcement_id)
         await refresh_dashboard_for_announcement(bot, announcement_id)
 
     if added or removed or missing or incomplete:

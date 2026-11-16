@@ -3,7 +3,7 @@ import asyncio
 from db import fetchall, execute, fetchone
 from time_utils import now, get_cutoff_datetime, format_close_time, syncs_to_sheets
 from views import RideView
-from exporter import trigger_sheet_reset
+from exporter import trigger_sheet_reset, schedule_resync
 from dashboard import render_dashboard, refresh_dashboard_for_announcement
 from dashboard_paginator import DashboardPaginator
 import availability
@@ -93,8 +93,11 @@ async def send_scheduled_announcements(bot) -> list:
             )
 
             # Wipe this category's sheet tab and make it track the new announcement
+            # If Google doesn't confirm, rebuild the tab in the background (a
+            # rebuild also wipes it and switches its tracking to this announcement).
             if syncs_to_sheets(content_category):
-                await trigger_sheet_reset(announcement_id, content_category)
+                if not await trigger_sheet_reset(announcement_id, content_category):
+                    schedule_resync(bot, announcement_id)
 
         await execute(
             """

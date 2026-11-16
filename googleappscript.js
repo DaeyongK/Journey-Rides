@@ -36,6 +36,18 @@ function doPost(e) {
       return ContentService.createTextOutput("✅ Sheet wiped and tracking new ID: " + aid);
     }
 
+    // TRIGGERED BY PYTHON TO RESYNC: rewrite the whole tab from the bot's
+    // database (every entry at its own row) and track this announcement.
+    if (action === "replace") {
+      var rows = payload.rows || [];
+      sheet.clear();
+      if (rows.length > 0 && rows[0].length > 0) {
+        sheet.getRange(1, 1, rows.length, rows[0].length).setValues(rows);
+      }
+      props.setProperty(memoryKey, aid);
+      return ContentService.createTextOutput("✅ Resynced " + rows.length + " rows for ID: " + aid);
+    }
+
     // If someone clicks a button on an old announcement, ignore it.
     if (savedAid && savedAid !== aid) {
       return ContentService.createTextOutput("⚠️ Ignored: This announcement is no longer active.");

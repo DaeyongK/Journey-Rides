@@ -2,7 +2,10 @@ import asyncio
 import os
 import discord
 from db import execute, fetchone, row_lock, transaction
-from exporter import remove_from_sheets, sync_to_sheets, mark_withdrawn_in_sheets
+from exporter import (
+    remove_from_sheets, sync_to_sheets, mark_withdrawn_in_sheets,
+    schedule_resync, sheet_reply_ok,
+)
 from time_utils import (
     format_close_time,
     is_ride_day,
@@ -80,6 +83,20 @@ async def _refresh_schedules(bot, poll_ids):
             await refresh_admin_message(bot, poll_id)
         except Exception as e:
             print(f"[withdraw] admin schedule refresh failed for {poll_id}: {e}")
+
+
+SHEET_LAG_NOTE = "\n*The shared sheet is a little behind — it will update automatically in a minute or two.*"
+
+
+def sheet_lag_note(bot, announcement_id, receipt) -> str:
+    # The DB is the source of truth. If the sheet didn't confirm (no reply,
+    # error, or tracking another announcement), rebuild it from the DB in the
+    # background instead of telling the user their action failed.
+    if sheet_reply_ok(receipt):
+        return ""
+    print(f"[sheets] unconfirmed sync for {announcement_id}: {receipt!r} — scheduling resync")
+    schedule_resync(bot, announcement_id)
+    return SHEET_LAG_NOTE
 
 
 async def get_content_category(announcement_id):
@@ -427,6 +444,7 @@ class DriverModal(discord.ui.Modal, title="Driver Info"):
         row_count = row["row_num"]
 
         # Sync to Google Sheets and wait for response.
+        lag_note = ""
         if syncs_to_sheets(content_category):
             google_receipt = await sync_to_sheets(
                     member=interaction.user,
@@ -441,14 +459,7 @@ class DriverModal(discord.ui.Modal, title="Driver Info"):
                     after_service=after_service
                 )
 
-            if google_receipt is None:
-                google_receipt = "Error: No response received from Google."
-
-            if "Error" in google_receipt or "⚠️" in google_receipt:
-                await interaction.edit_original_response(
-                    content=f"❌ **Google Sheets Error:**\n`{google_receipt}`\n*Please try again or contact an admin.*"
-                )
-                return
+            lag_note = sheet_lag_note(interaction.client, self.announcement_id, google_receipt)
         
         # Stores information
         await execute(
@@ -472,7 +483,7 @@ class DriverModal(discord.ui.Modal, title="Driver Info"):
                 phone
             )
         )
-        await interaction.edit_original_response(content="✅ You're registered to drive — seats and info saved.")
+        await interaction.edit_original_response(content="✅ You're registered to drive — seats and info saved." + lag_note)
 
         await refresh_dashboard_for_announcement(interaction.client, self.announcement_id)
 
@@ -545,8 +556,9 @@ class RiderModal(discord.ui.Modal, title = "Rider Info"):
             )
         
         row_count = row["row_num"]
-        
+
         # Sync to Google Sheets and wait for response.
+        lag_note = ""
         if syncs_to_sheets(content_category):
             google_receipt = await sync_to_sheets(
                     member=interaction.user,
@@ -561,14 +573,7 @@ class RiderModal(discord.ui.Modal, title = "Rider Info"):
                     after_service=after_service
                 )
 
-            if google_receipt is None:
-                google_receipt = "Error: No response received from Google."
-
-            if "Error" in google_receipt or "⚠️" in google_receipt:
-                await interaction.edit_original_response(
-                    content=f"❌ **Google Sheets Error:**\n`{google_receipt}`\n*Please try again or contact an admin.*"
-                )
-                return
+            lag_note = sheet_lag_note(interaction.client, self.announcement_id, google_receipt)
 
         await execute(
             """
@@ -591,7 +596,7 @@ class RiderModal(discord.ui.Modal, title = "Rider Info"):
             )
         )
 
-        await interaction.edit_original_response(content="✅ You are now registered as a rider.")
+        await interaction.edit_original_response(content="✅ You are now registered as a rider." + lag_note)
 
         await refresh_dashboard_for_announcement(interaction.client, self.announcement_id)
         
@@ -773,6 +778,7 @@ class RideView(discord.ui.View):
             # note is set to "WITHDRAWN" instead of clearing the row (coordinators
             # are already working off the printed sheet by then).
             same_day_rider_withdrawal = role == "rider" and is_ride_day(ride_date)
+            lag_note = ""
             if syncs_to_sheets(content_category):
                 sheet_action = mark_withdrawn_in_sheets if same_day_rider_withdrawal else remove_from_sheets
                 google_receipt = await sheet_action(
@@ -788,23 +794,13 @@ class RideView(discord.ui.View):
                     after_service
                 )
 
-                if google_receipt is None:
-                    google_receipt = "Error: No response received from Google."
-
-                if "Error" in google_receipt or "⚠️" in google_receipt:
-                    # Google can hand back a full HTML error page; keep the Discord
-                    # message under the 2000-char limit.
-                    snippet = " ".join(google_receipt.split())[:300]
-                    await interaction.edit_original_response(
-                        content=f"❌ **Google Sheets Error:**\n`{snippet}`\n*Your withdrawal was processed locally but failed to sync with Google Sheets. Please contact an admin to resolve this.*"
-                    )
-                    return
+                lag_note = sheet_lag_note(interaction.client, self.announcement_id, google_receipt)
 
             # Edit ephemeral response to confirm successful withdrawal
             if same_day_rider_withdrawal:
-                await interaction.edit_original_response(content="✅ You have successfully withdrawn. Since the ride is today, your spot on the sheet has been marked **WITHDRAWN**.")
+                await interaction.edit_original_response(content="✅ You have successfully withdrawn. Since the ride is today, your spot on the sheet has been marked **WITHDRAWN**." + lag_note)
             else:
-                await interaction.edit_original_response(content="✅ You have successfully withdrawn and been removed from the ride list.")
+                await interaction.edit_original_response(content="✅ You have successfully withdrawn and been removed from the ride list." + lag_note)
             await refresh_dashboard_for_announcement(interaction.client, self.announcement_id)
 
             WITHDRAW_CHANNEL_ID = int(os.getenv("WITHDRAW_CHANNEL_ID"))
