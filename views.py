@@ -40,29 +40,40 @@ def get_school(member) -> str:
             return school
     return None
 
-AFTER_SERVICE_LABEL = "F = Food, R = Return to campus, N = No pref"
+AFTER_SERVICE_CHOICES = {"F": "Food", "R": "Return to campus", "N": "No preference"}
 
 
-def after_service_input(default=None) -> discord.ui.TextInput:
-    # Sunday Service only: is this person going to food or back to campus after service?
-    field = discord.ui.TextInput(
-        label=AFTER_SERVICE_LABEL,
-        placeholder="F, R, or N",
+def add_choice_dropdown(modal, text, choices, default=None, placeholder=None) -> discord.ui.Select:
+    # Adds a required single-choice dropdown (wrapped in a Label) to a modal.
+    # `choices` maps stored value -> display label. Read the pick via select.values[0].
+    select = discord.ui.Select(
+        placeholder=placeholder,
+        min_values=1,
+        max_values=1,
         required=True,
-        min_length=1,
-        max_length=1,
+        options=[
+            discord.SelectOption(label=label, value=value, default=(value == default))
+            for value, label in choices.items()
+        ],
     )
-    if default:
-        field.default = default
-    return field
+    modal.add_item(discord.ui.Label(text=text, component=select))
+    return select
 
 
-# Returns 'F' / 'R' / 'N', or raises ValueError("after_service") for anything else
-def parse_after_service(value: str) -> str:
-    choice = value.strip().upper()
-    if choice not in ("F", "R", "N"):
-        raise ValueError("after_service")
-    return choice
+def add_after_service_dropdown(modal, default=None) -> discord.ui.Select:
+    # Sunday Service only: is this person going to food or back to campus after service?
+    return add_choice_dropdown(
+        modal, "After service", AFTER_SERVICE_CHOICES, default,
+        placeholder="Food, return to campus, or no preference",
+    )
+
+
+def add_category_dropdown(modal, default=None) -> discord.ui.Select:
+    return add_choice_dropdown(
+        modal, "Category",
+        {c: ride_type_label(c) for c in ANNOUNCEMENT_CATEGORIES},
+        default, placeholder="Choose a ride category",
+    )
 
 
 # Background tasks need a strong reference or they can be garbage-collected mid-run
@@ -140,33 +151,10 @@ class AnnouncementContentModal(discord.ui.Modal, title="Announcement Content"):
         self.reactable = reactable
         self.ride_date = ride_date
 
-        if self.reactable:
-            self.content_category = discord.ui.TextInput(
-                label="Category",
-                style=discord.TextStyle.short,
-                placeholder="F = Friday PM, S = Sunday Service, E = Special Event",
-                required=True,
-                max_length=1,
-            )
-            self.add_item(self.content_category)
-        else:
-            self.content_category = None
+        self.content_category = add_category_dropdown(self) if self.reactable else None
 
     async def on_submit(self, interaction: discord.Interaction):
-        category_value = None
-
-        if self.content_category:
-            raw_category = self.content_category.value.strip().upper()
-
-            if raw_category not in ANNOUNCEMENT_CATEGORIES:
-                await interaction.response.send_message(
-                    "❌ **Invalid Category!** Please recreate the announcement and type exactly "
-                    "**F** (Friday PM), **S** (Sunday Service), or **E** (Special Event).",
-                    ephemeral=True
-                )
-                return
-
-            category_value = raw_category
+        category_value = self.content_category.values[0] if self.content_category else None
 
         # Special events aren't tied to a Friday/Sunday and don't use the driver pipeline
         if self.ride_date and category_value == "E":
@@ -244,32 +232,15 @@ class AnnouncementEditModal(discord.ui.Modal, title="Edit Announcement"):
         self.title_input.default = old_title
         self.content_input.default = old_content
 
-        if old_content_category is not None:
-            self.content_category = discord.ui.TextInput(
-                label="Category",
-                style=discord.TextStyle.short,
-                placeholder="F = Friday PM, S = Sunday Service, E = Special Event",
-                required=True,
-                max_length=1,
-                default=old_content_category
-            )
-            self.add_item(self.content_category)
-        else:
-            self.content_category = None
+        self.content_category = (
+            add_category_dropdown(self, old_content_category)
+            if old_content_category is not None else None
+        )
 
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
 
-        new_category = None
-        if self.content_category:
-            new_category = self.content_category.value.strip().upper()
-            if new_category not in ANNOUNCEMENT_CATEGORIES:
-                await interaction.followup.send(
-                    "❌ **Invalid Category!** Use exactly **F** (Friday PM), "
-                    "**S** (Sunday Service), or **E** (Special Event).",
-                    ephemeral=True,
-                )
-                return
+        new_category = self.content_category.values[0] if self.content_category else None
 
         await execute(
             """
@@ -365,8 +336,7 @@ class DriverModal(discord.ui.Modal, title="Driver Info"):
             self.info.default = default_info
         self.after_service = None
         if asks_after_service(content_category):
-            self.after_service = after_service_input(default_after_service)
-            self.add_item(self.after_service)
+            self.after_service = add_after_service_dropdown(self, default_after_service)
 
     async def on_submit(self, interaction: discord.Interaction):
         # Instantly send the loading message
@@ -396,12 +366,10 @@ class DriverModal(discord.ui.Modal, title="Driver Info"):
             if len(self.info.value) > 130:
                 raise ValueError("info")
 
-            after_service = parse_after_service(self.after_service.value) if self.after_service else None
+            after_service = self.after_service.values[0] if self.after_service else None
 
         except ValueError as e:
             # Edit ephemeral response if validation fails
-            if str(e) == "after_service":
-                await interaction.edit_original_response(content="❌ Please enter **F** (food), **R** (return to campus), or **N** (no preference).")
             if str(e) == "seats":
                 await interaction.edit_original_response(content="❌ Please enter a valid positive number of seats.")
             if str(e) == "phone":
@@ -498,8 +466,7 @@ class RiderModal(discord.ui.Modal, title = "Rider Info"):
             self.phone.default = default_number
         self.after_service = None
         if asks_after_service(content_category):
-            self.after_service = after_service_input()
-            self.add_item(self.after_service)
+            self.after_service = add_after_service_dropdown(self)
 
     async def on_submit(self, interaction: discord.Interaction):
         # Instantly send the loading message
@@ -523,13 +490,11 @@ class RiderModal(discord.ui.Modal, title = "Rider Info"):
             if len(self.info.value) > 130:
                 raise ValueError("info")
 
-            after_service = parse_after_service(self.after_service.value) if self.after_service else None
+            after_service = self.after_service.values[0] if self.after_service else None
 
         # Edit ephemeral message if validation fails
 
         except ValueError as e:
-            if str(e) == "after_service":
-                await interaction.edit_original_response(content="❌ Please enter **F** (food), **R** (return to campus), or **N** (no preference).")
             if str(e) == "phone":
                 await interaction.edit_original_response(content="❌ Please enter a valid phone number (e.g 9999999999 without dashes).")
             if str(e) == "info":
