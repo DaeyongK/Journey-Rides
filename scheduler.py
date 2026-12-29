@@ -7,6 +7,7 @@ from exporter import trigger_sheet_reset, schedule_resync
 from dashboard import render_dashboard, refresh_dashboard_for_announcement
 from dashboard_paginator import DashboardPaginator
 import availability
+import weekly
 from dotenv import load_dotenv
 load_dotenv()
 
@@ -31,6 +32,7 @@ async def scheduler_loop(bot):
             for aid in closed_announcement_ids:
                 await refresh_dashboard_for_announcement(bot, aid)
             await purge_old_announcements(bot)
+            await weekly.maybe_ensure_weeks()
         except Exception as e:
             print(f"[scheduler] error: {e}")
 

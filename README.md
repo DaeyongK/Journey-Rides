@@ -313,6 +313,11 @@ ALLOWED_ROLE_ID=123456789012345678
 GT_ROLE_ID=123456789012345678
 EMORY_ROLE_ID=123456789012345678
 GSU_ROLE_ID=123456789012345678
+
+# Optional: internal API for the admin website (journey-rides-web).
+# Leave BOT_API_SECRET unset to keep the API off.
+BOT_API_SECRET=a-long-random-string
+BOT_API_PORT=8080
 ```
 
 ### 5️⃣ Run the Bot
@@ -525,3 +530,36 @@ The bot requires the following Discord permissions:
 - Dashboards auto-refresh every second
 - Editing closed announcements is allowed
 - Riders and drivers cannot double-register
+
+
+## 🌐 Admin Website API
+
+The admin website ([journey-rides-web](https://github.com/jshuao/journey-rides-web)) manages announcements, signup rosters, rider–driver pairings and shortfalls. It reads this bot's Postgres directly and sends every action with Discord or Google Sheet side effects to a small internal HTTP API in the bot (`bot_api.py`).
+
+- Starts on launch when `BOT_API_SECRET` is set. It listens on `BOT_API_PORT` (default 8080) on IPv4 and IPv6.
+- On Railway, keep the bot private (no public domain). The website reaches it at `http://${{bot.RAILWAY_PRIVATE_DOMAIN}}:8080` with the same `BOT_API_SECRET`.
+- Every request needs `Authorization: Bearer <BOT_API_SECRET>`. The website names the admin in `X-Admin-User`.
+- The endpoints run the same code as the buttons and slash commands (`signups.py`, `announcement_service.py`). Removing someone from the website is the same as them pressing **Withdraw**: the dashboard, the Sheet and the withdraw channel are updated, and they're taken off the availability schedule for that ride.
+
+| Method | Path | Does |
+| --- | --- | --- |
+| GET | `/health` | `{ok, discord_ready}` |
+| POST | `/announcements` | Schedule an announcement. Times without an offset are US/Eastern. |
+| POST | `/announcements/series` | The 3-announcement service series (`/announcement_service`) |
+| PATCH | `/announcements/{id}` | Edit. Scheduled: anything. Open: text, category, close time. Closed: text, category. |
+| POST | `/announcements/{id}/close` | Close signups now |
+| DELETE | `/announcements/{id}` | Unschedule, or delete with its post, dashboard and signups |
+| POST | `/announcements/{id}/resync-sheet` | Rebuild the Sheet tab from the database |
+| POST | `/announcements/{id}/entries` | Add a driver or rider by hand |
+| PATCH | `/announcements/{id}/entries/{user_id}` | Edit school, seats, phone, info, after-service |
+| DELETE | `/announcements/{id}/entries/{user_id}` | Remove (same as Withdraw) |
+| PATCH | `/weeks/{week_id}` | Weekly series: set the on-site POC (`poc`) or switch Joint/College (`type`, only before anything has posted) |
+| POST | `/weeks/{week_id}/skip` | Cancel a week's posts that haven't gone out; the automation won't recreate it |
+| POST | `/weeks/{week_id}/restore` | Bring a skipped week back |
+| POST | `/weekly/run` | Run the weekly automation now |
+
+### Weekly series
+
+Friday PM and Sunday Service can post their 3-announcement series every week on their own. Each section is **off** until it's turned on from the website. When it's on, the scheduler creates each week's series (from the section's default template; Sunday defaults to College) about a week before the signup post goes out, with the on-site POC as `TBD` until an admin fills it in. Templates start as copies of `service_templates.py` in the `service_templates` table and can be edited from the website; `{date}` and `{poc}` are filled in per week. Each week is a row in `service_weeks` (also made by `/announcement_service`, so the automation never doubles up). A skipped week keeps its row.
+
+The bot also keeps two tables for the website: `members` (names and schools, refreshed on startup and from member events) and `ride_pairings` (written only by the website; never shown in Discord or the Sheet).
