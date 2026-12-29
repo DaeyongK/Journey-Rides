@@ -171,6 +171,87 @@ CREATE TABLE IF NOT EXISTS availability_assignments (
 );
 
 -- ─────────────────────────────────────────────────────────────
+-- Server members (for the admin website, which can't see Discord)
+-- Kept current by the bot: full refresh on startup, then member events.
+-- People who leave stay with in_server = FALSE so old rosters keep names.
+-- ─────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS members (
+    -- Discord user ID (snowflake)
+    user_id      BIGINT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    username     TEXT NOT NULL,
+    -- 'GT' | 'Emory' | 'GSU' from their school role; NULL if none
+    school       TEXT,
+    in_server    BOOLEAN NOT NULL DEFAULT TRUE,
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- ─────────────────────────────────────────────────────────────
+-- Rider → driver pairings (admin website only; never shown in
+-- Discord or the Sheet). Written by the website, not the bot.
+-- Cascades: a withdrawn rider loses their pairing; a withdrawn
+-- driver's riders become unpaired.
+-- ─────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS ride_pairings (
+    announcement_id UUID   NOT NULL,
+    rider_id        BIGINT NOT NULL,
+    driver_id       BIGINT NOT NULL,
+    -- website admin username
+    assigned_by     TEXT   NOT NULL,
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (announcement_id, rider_id),
+    FOREIGN KEY (announcement_id, rider_id)
+        REFERENCES ride_entries (announcement_id, user_id) ON DELETE CASCADE,
+    FOREIGN KEY (announcement_id, driver_id)
+        REFERENCES ride_entries (announcement_id, user_id) ON DELETE CASCADE
+);
+
+-- ─────────────────────────────────────────────────────────────
+-- Weekly service series (Friday PM / Sunday Service)
+-- ─────────────────────────────────────────────────────────────
+-- Editable copies of service_templates.py (seeded from it on startup; edits
+-- from the admin website live here). {date} and {poc} are filled in per week.
+CREATE TABLE IF NOT EXISTS service_templates (
+    type             TEXT NOT NULL CHECK (type IN ('F', 'SJ', 'SC')),
+    slot             TEXT NOT NULL CHECK (slot IN ('open', 'reminder', 'recap')),
+    title            TEXT NOT NULL,
+    body             TEXT NOT NULL,
+    reactable        BOOLEAN NOT NULL,
+    send_offset_days INTEGER NOT NULL,
+    send_time        TEXT NOT NULL,   -- 'HH:MM' Eastern
+    end_offset_days  INTEGER NOT NULL,
+    end_time         TEXT NOT NULL,   -- 'HH:MM' Eastern
+    updated_by       TEXT,
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (type, slot)
+);
+
+-- Per section: is the weekly series created automatically, and (Sunday)
+-- which template it uses by default. Off until turned on from the website.
+CREATE TABLE IF NOT EXISTS weekly_settings (
+    section      TEXT PRIMARY KEY CHECK (section IN ('F', 'S')),
+    enabled      BOOLEAN NOT NULL DEFAULT FALSE,
+    default_type TEXT NOT NULL CHECK (default_type IN ('F', 'SJ', 'SC'))
+);
+INSERT INTO weekly_settings (section, enabled, default_type) VALUES
+    ('F', FALSE, 'F'), ('S', FALSE, 'SC')
+ON CONFLICT (section) DO NOTHING;
+
+-- One row per section per ride date, whether made automatically or by hand.
+-- A skipped week keeps its row so the automation doesn't recreate it.
+CREATE TABLE IF NOT EXISTS service_weeks (
+    id         UUID PRIMARY KEY,
+    section    TEXT NOT NULL CHECK (section IN ('F', 'S')),
+    ride_date  DATE NOT NULL,
+    type       TEXT NOT NULL CHECK (type IN ('F', 'SJ', 'SC')),
+    poc        TEXT,                -- NULL = not set yet (shown as TBD)
+    status     TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'skipped')),
+    created_by TEXT NOT NULL,       -- 'auto' or who made it
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (section, ride_date)
+);
+
+-- ─────────────────────────────────────────────────────────────
 -- Performance Indexes
 -- (single-column poll_id / announcement_id lookups are already served by the
 --  leftmost column of each table's composite PRIMARY KEY)
@@ -184,6 +265,9 @@ CREATE INDEX IF NOT EXISTS idx_announcements_end_at
 CREATE INDEX IF NOT EXISTS idx_avail_assign_ride
     ON availability_assignments (ride_date, ride_type);
 
+CREATE INDEX IF NOT EXISTS idx_ride_pairings_driver
+    ON ride_pairings (announcement_id, driver_id);
+
 -- ─────────────────────────────────────────────────────────────
 -- Migrations for pre-existing databases (idempotent)
 --
@@ -193,6 +277,12 @@ CREATE INDEX IF NOT EXISTS idx_avail_assign_ride
 -- ─────────────────────────────────────────────────────────────
 ALTER TABLE announcements
     ADD COLUMN IF NOT EXISTS ride_date DATE;
+
+-- Which weekly series (and which of its 3 posts) an announcement belongs to
+ALTER TABLE announcements
+    ADD COLUMN IF NOT EXISTS service_week_id UUID REFERENCES service_weeks(id) ON DELETE SET NULL;
+ALTER TABLE announcements
+    ADD COLUMN IF NOT EXISTS series_slot TEXT CHECK (series_slot IN ('open', 'reminder', 'recap'));
 
 ALTER TABLE ride_entries
     ADD COLUMN IF NOT EXISTS auto_assigned BOOLEAN NOT NULL DEFAULT FALSE;

@@ -11,6 +11,11 @@ from dashboard import render_dashboard
 from dashboard_paginator import DashboardPaginator
 from scheduler import scheduler_loop, delete_announcement
 import availability
+import announcement_service as announcements_svc  # aliased: a slash command below is named announcement_service
+import bot_api
+import members
+import weekly
+from announcement_service import AnnouncementError
 from dotenv import load_dotenv
 from service_templates import SERVICE_TEMPLATES
 load_dotenv()
@@ -35,6 +40,7 @@ bot.setup = False
 async def on_ready():
     if not bot.setup:
         await init_db()
+        await weekly.seed_templates()
 
         # Restoring views for sent and closed announcements for persistence
         rows = await fetchall(
@@ -60,9 +66,52 @@ async def on_ready():
 
         # Start scheduler loop
         bot.loop.create_task(scheduler_loop(bot))
+
+        # Admin website support: member directory + internal API
+        try:
+            await members.refresh_all(bot)
+        except Exception as e:
+            print(f"[members] refresh failed: {e}")
+        await bot_api.start(bot)
+
         bot.setup = True
     else:
         print("Bot is already set up and ready.")
+
+
+# ─────────────────────────────────────────────────────────────
+# Keep the members table current for the admin website
+# ─────────────────────────────────────────────────────────────
+async def _member_event(coro):
+    try:
+        await coro
+    except Exception as e:
+        print(f"[members] update failed: {e}")
+
+
+@bot.event
+async def on_member_join(member):
+    await _member_event(members.upsert_member(member))
+
+
+@bot.event
+async def on_member_update(before, after):
+    if (before.display_name, before.roles) != (after.display_name, after.roles):
+        await _member_event(members.upsert_member(after))
+
+
+@bot.event
+async def on_user_update(before, after):
+    # Username / global display name changes arrive as user (not member) updates
+    guild = bot.get_guild(int(os.getenv("SERVER_ID")))
+    member = guild.get_member(after.id) if guild else None
+    if member:
+        await _member_event(members.upsert_member(member))
+
+
+@bot.event
+async def on_member_remove(member):
+    await _member_event(members.mark_left(member))
 
 
 # ─────────────────────────────────────────────────────────────
@@ -388,46 +437,14 @@ async def announcement_service(
     tpl = SERVICE_TEMPLATES[type.value]
 
     try:
-        rd = _date.fromisoformat(ride_date)
-    except ValueError:
-        await interaction.response.send_message(
-            "❌ Invalid `ride_date`. Use exactly `YYYY-MM-DD` (e.g. 2026-09-04).", ephemeral=True
-        )
+        created = await announcements_svc.create_service_series(ride_date, type.value, onsite_poc, f"{interaction.user.display_name} (Discord)")
+    except AnnouncementError as e:
+        await interaction.response.send_message(f"❌ {e.message}", ephemeral=True)
         return
-
-    if ride_type_for_date(rd) != tpl["ride_weekday"]:
-        needed = "Friday" if tpl["ride_weekday"] == "F" else "Sunday"
-        await interaction.response.send_message(
-            f"❌ `{ride_date}` is a {rd.strftime('%A')}, but **{tpl['label']}** must fall on a {needed}.",
-            ephemeral=True,
-        )
-        return
-
-    placeholders = {"date": fmt_ride_date(rd), "poc": onsite_poc}
-
-    created = []
-    for slot_key in ("open", "reminder", "recap"):
-        slot = tpl["slots"][slot_key]
-        send_at_dt = combine_eastern_to_utc(rd + timedelta(days=slot["send_offset_days"]), slot["send_time"])
-        end_at_dt = combine_eastern_to_utc(rd + timedelta(days=slot["end_offset_days"]), slot["end_time"])
-
-        aid = str(uuid.uuid4())
-        title = slot["title"].format(**placeholders)
-        body = slot["body"].format(**placeholders)
-
-        await execute(
-            """
-            INSERT INTO announcements
-                (id, title, content, content_category, send_at, end_at, state, reactable, ride_date)
-            VALUES ($1, $2, $3, $4, $5, $6, 'scheduled', $7, $8)
-            """,
-            (aid, title, body, tpl["content_category"], send_at_dt, end_at_dt, slot["reactable"], rd),
-        )
-        created.append((slot_key, aid, send_at_dt))
 
     lines = "\n".join(
-        f"• **{slot_key}** — `{aid}` — sends {fmt_time(send_at)}"
-        for slot_key, aid, send_at in created
+        f"• **{c['slot']}** — `{c['id']}` — sends {fmt_time(c['send_at'])}"
+        for c in created
     )
     await interaction.response.send_message(
         f"✅ Created **{tpl['label']}** series for `{ride_date}`:\n{lines}",

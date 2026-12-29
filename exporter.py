@@ -336,10 +336,10 @@ async def get_pasteable_text(bot, announcement_id) -> str:
 
             # Must match the column layout in googleappscript.js
             if with_fr:
-                row_parts += [d_name, str(d_seats), d_phone, d_info, d_fr,
+                row_parts += [d_name, str(d_seats) if d_seats else "", d_phone, d_info, d_fr,
                               r_name, r_phone, r_info, r_fr, ""]
             else:
-                row_parts += [d_name, str(d_seats), d_phone, d_info,
+                row_parts += [d_name, str(d_seats) if d_seats else "", d_phone, d_info,
                               r_name, r_phone, r_info, ""]
 
         output.write("\t".join(row_parts) + "\n")

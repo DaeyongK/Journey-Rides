@@ -1,22 +1,16 @@
-import asyncio
 import os
 import discord
-from db import execute, fetchone, row_lock, transaction
-from exporter import (
-    remove_from_sheets, sync_to_sheets, mark_withdrawn_in_sheets,
-    schedule_resync, sheet_reply_ok,
-)
+from db import execute, fetchone
 from time_utils import (
-    format_close_time,
-    is_ride_day,
-    now,
     ride_type_for_date,
     ride_type_label,
     ANNOUNCEMENT_CATEGORIES,
     asks_after_service,
-    syncs_to_sheets,
 )
 from dashboard import refresh_dashboard_for_announcement
+import signups
+from signups import SignupError
+import announcement_service
 from dotenv import load_dotenv
 load_dotenv()
 
@@ -76,38 +70,7 @@ def add_category_dropdown(modal, default=None) -> discord.ui.Select:
     )
 
 
-# Background tasks need a strong reference or they can be garbage-collected mid-run
-_background_tasks = set()
-
-
-def _spawn(coro):
-    task = asyncio.create_task(coro)
-    _background_tasks.add(task)
-    task.add_done_callback(_background_tasks.discard)
-
-
-async def _refresh_schedules(bot, poll_ids):
-    # Imported here: availability imports views, so a top-level import would be circular
-    from availability import refresh_admin_message
-    for poll_id in poll_ids:
-        try:
-            await refresh_admin_message(bot, poll_id)
-        except Exception as e:
-            print(f"[withdraw] admin schedule refresh failed for {poll_id}: {e}")
-
-
 SHEET_LAG_NOTE = "\n*The shared sheet is a little behind — it will update automatically in a minute or two.*"
-
-
-def sheet_lag_note(bot, announcement_id, receipt) -> str:
-    # The DB is the source of truth. If the sheet didn't confirm (no reply,
-    # error, or tracking another announcement), rebuild it from the DB in the
-    # background instead of telling the user their action failed.
-    if sheet_reply_ok(receipt):
-        return ""
-    print(f"[sheets] unconfirmed sync for {announcement_id}: {receipt!r} — scheduling resync")
-    schedule_resync(bot, announcement_id)
-    return SHEET_LAG_NOTE
 
 
 async def get_content_category(announcement_id):
@@ -242,77 +205,13 @@ class AnnouncementEditModal(discord.ui.Modal, title="Edit Announcement"):
 
         new_category = self.content_category.values[0] if self.content_category else None
 
-        await execute(
-            """
-            UPDATE announcements
-            SET title=$1, content=$2, content_category=$3
-            WHERE id=$4
-            """,
-            (
-                self.title_input.value,
-                self.content_input.value,
-                new_category,
-                self.announcement_id,
-            )
+        await announcement_service.save_edit(
+            interaction.client,
+            self.announcement_id,
+            title=self.title_input.value,
+            content=self.content_input.value,
+            content_category=new_category,
         )
-
-        row = await fetchone(
-            """
-            SELECT message_id, reactable
-            FROM announcements
-            WHERE id=$1
-            """,
-            (self.announcement_id,)
-        )
-
-        if row:
-            message_id, reactable = row
-
-            # Update public message
-            public_ch = interaction.client.get_channel(PUBLIC_CHANNEL_ID)
-            if not public_ch:
-                try:
-                    public_ch = await interaction.client.fetch_channel(PUBLIC_CHANNEL_ID)
-                except Exception:
-                    public_ch = None
-
-            if public_ch and message_id:
-                try:
-                    msg = await public_ch.fetch_message(message_id)
-
-                    header = f"**{self.title_input.value}**"
-
-                    row = await fetchone(
-                        """
-                        SELECT end_at
-                        FROM announcements
-                        WHERE id=$1
-                        """,
-                        (self.announcement_id,)
-                    )
-
-                    end_at = None
-
-                    if row:
-                        end_at = row["end_at"]
-
-                    if reactable:
-                        close_text = format_close_time(end_at)
-                        header += f"\n{close_text}"
-
-                    await msg.edit(
-                        content=f"{header}\n{self.content_input.value}"
-                    )
-
-                except Exception as e:
-                    print(e)
-
-            # Refresh dashboard (if reactable)
-            if reactable:
-                await refresh_dashboard_for_announcement(
-                    interaction.client,
-                    self.announcement_id
-                )
 
         await interaction.followup.send(
             "✅ Announcement updated successfully.",
@@ -341,116 +240,27 @@ class DriverModal(discord.ui.Modal, title="Driver Info"):
     async def on_submit(self, interaction: discord.Interaction):
         # Instantly send the loading message
         await interaction.response.send_message("⏳ Registering...", ephemeral=True)
-        
+
         school = get_school(interaction.user).strip()
-        
-        cat_record = await fetchone(
-            "SELECT content_category FROM announcements WHERE id=$1 AND reactable=$2",
-            (self.announcement_id, True)
-        )
-        content_category = cat_record[0] if cat_record else "F"
 
         try:
-            if not str.isdigit(self.seats.value):
-                raise ValueError("seats")
-
-            seats = int(self.seats.value)
-            if seats <= 0:
-                raise ValueError("seats")
-
-            phone = self.phone.value
-            if not str.isdigit(self.phone.value) or len(self.phone.value) != 10:
-                raise ValueError("phone")
-
-            info = self.info.value
-            if len(self.info.value) > 130:
-                raise ValueError("info")
-
+            seats = signups.parse_seats(self.seats.value)
+            phone = signups.parse_phone(self.phone.value)
+            info = signups.parse_info(self.info.value)
             after_service = self.after_service.values[0] if self.after_service else None
 
-        except ValueError as e:
-            # Edit ephemeral response if validation fails
-            if str(e) == "seats":
-                await interaction.edit_original_response(content="❌ Please enter a valid positive number of seats.")
-            if str(e) == "phone":
-                await interaction.edit_original_response(content="❌ Please enter a valid phone number (e.g 9999999999 without dashes).")
-            if str(e) == "info":
-                await interaction.edit_original_response(content="❌ Additional information is limited to 130 characters.")
+            # Upsert: a driver may already have a row if they were auto-registered
+            # from the availability schedule — in that case keep their row_num and
+            # just fill in the details they're now submitting.
+            result = await signups.register_driver(
+                interaction.client, self.announcement_id, interaction.user,
+                school, seats, phone, info, after_service,
+            )
+        except SignupError as e:
+            await interaction.edit_original_response(content=f"❌ {e.message}")
             return
 
-        # Upsert: a driver may already have a row if they were auto-registered
-        # from the availability schedule — in that case keep their row_num and
-        # just fill in the details they're now submitting.
-        async with row_lock:
-            row = await fetchone(
-                """
-                INSERT INTO ride_entries (
-                    announcement_id, user_id, school, role, seats, updated_at, phone, info, row_num, auto_assigned,
-                    after_service
-                )
-                SELECT
-                    $1, $2, $3, 'driver', $4, NOW(), $5, $6,
-                    COALESCE(MAX(row_num), 0) + 1, FALSE, $7
-                FROM ride_entries
-                WHERE announcement_id = $1
-                  AND role = 'driver'
-                  AND school = $3
-                ON CONFLICT (announcement_id, user_id) DO UPDATE SET
-                    school = EXCLUDED.school,
-                    role = 'driver',
-                    seats = EXCLUDED.seats,
-                    phone = EXCLUDED.phone,
-                    info = EXCLUDED.info,
-                    after_service = EXCLUDED.after_service,
-                    updated_at = NOW(),
-                    auto_assigned = FALSE
-                RETURNING row_num
-                """,
-                (self.announcement_id, interaction.user.id, school, seats, phone, info, after_service)
-            )
-
-        row_count = row["row_num"]
-
-        # Sync to Google Sheets and wait for response.
-        lag_note = ""
-        if syncs_to_sheets(content_category):
-            google_receipt = await sync_to_sheets(
-                    member=interaction.user,
-                    announcement_id=self.announcement_id,
-                    school=school,
-                    role="driver",
-                    seats=seats,
-                    phone=phone,
-                    info=info,
-                    count=row_count,
-                    content_category=content_category,
-                    after_service=after_service
-                )
-
-            lag_note = sheet_lag_note(interaction.client, self.announcement_id, google_receipt)
-        
-        # Stores information
-        await execute(
-            """
-            INSERT INTO saved_info (
-                user_id,
-                role,
-                seats,
-                phone
-            )
-            VALUES ($1, 'driver', $2, $3)
-            ON CONFLICT (user_id)
-            DO UPDATE SET
-                role = 'driver',
-                seats = EXCLUDED.seats,
-                phone = EXCLUDED.phone
-            """,
-            (
-                interaction.user.id,
-                seats,
-                phone
-            )
-        )
+        lag_note = "" if result["sheet_synced"] else SHEET_LAG_NOTE
         await interaction.edit_original_response(content="✅ You're registered to drive — seats and info saved." + lag_note)
 
         await refresh_dashboard_for_announcement(interaction.client, self.announcement_id)
@@ -471,100 +281,27 @@ class RiderModal(discord.ui.Modal, title = "Rider Info"):
     async def on_submit(self, interaction: discord.Interaction):
         # Instantly send the loading message
         await interaction.response.send_message("⏳ Registering...", ephemeral=True)
-        
+
         school = get_school(interaction.user).strip()
-        
-        cat_record = await fetchone(
-            "SELECT content_category FROM announcements WHERE id=$1 AND reactable=$2",
-            (self.announcement_id, True)
-        )
-        content_category = cat_record[0] if cat_record else "F"
 
         try:
-
-            phone = self.phone.value
-            if not str.isdigit(self.phone.value) or len(self.phone.value) != 10:
-                raise ValueError("phone")
-
-            info = self.info.value
-            if len(self.info.value) > 130:
-                raise ValueError("info")
-
+            phone = signups.parse_phone(self.phone.value)
+            info = signups.parse_info(self.info.value)
             after_service = self.after_service.values[0] if self.after_service else None
 
-        # Edit ephemeral message if validation fails
-
-        except ValueError as e:
-            if str(e) == "phone":
-                await interaction.edit_original_response(content="❌ Please enter a valid phone number (e.g 9999999999 without dashes).")
-            if str(e) == "info":
-                await interaction.edit_original_response(content="❌ Additional information is limited to 130 characters.")
+            result = await signups.register_rider(
+                interaction.client, self.announcement_id, interaction.user,
+                school, phone, info, after_service,
+            )
+        except SignupError as e:
+            await interaction.edit_original_response(content=f"❌ {e.message}")
             return
 
-        async with row_lock:
-            row = await fetchone(
-                """
-                INSERT INTO ride_entries (
-                    announcement_id, user_id, school, role, seats, updated_at, phone, info, row_num,
-                    after_service
-                )
-                SELECT
-                    $1, $2, $3, 'rider', NULL, NOW(), $4, $5,
-                    COALESCE(MAX(row_num), 0) + 1, $6
-                FROM ride_entries
-                WHERE announcement_id = $1
-                  AND role = 'rider'
-                  AND school = $3
-                RETURNING row_num;
-                """,
-                (self.announcement_id, interaction.user.id, school, phone, info, after_service)
-            )
-        
-        row_count = row["row_num"]
-
-        # Sync to Google Sheets and wait for response.
-        lag_note = ""
-        if syncs_to_sheets(content_category):
-            google_receipt = await sync_to_sheets(
-                    member=interaction.user,
-                    announcement_id=self.announcement_id,
-                    school=school,
-                    role="rider",
-                    seats=None,
-                    phone=phone,
-                    info=info,
-                    count=row_count,
-                    content_category=content_category,
-                    after_service=after_service
-                )
-
-            lag_note = sheet_lag_note(interaction.client, self.announcement_id, google_receipt)
-
-        await execute(
-            """
-            INSERT INTO saved_info (
-                user_id,
-                role,
-                seats,
-                phone
-            )
-            VALUES ($1, 'rider', NULL, $2)
-            ON CONFLICT (user_id)
-            DO UPDATE SET
-                role = 'rider',
-                seats = COALESCE(EXCLUDED.seats, saved_info.seats),
-                phone = COALESCE(EXCLUDED.phone, saved_info.phone)
-            """,
-            (
-                interaction.user.id,
-                phone
-            )
-        )
-
+        lag_note = "" if result["sheet_synced"] else SHEET_LAG_NOTE
         await interaction.edit_original_response(content="✅ You are now registered as a rider." + lag_note)
 
         await refresh_dashboard_for_announcement(interaction.client, self.announcement_id)
-        
+
 # ─────────────────────────────────────────────────────────────
 # Ride View (Public Buttons)
 # ─────────────────────────────────────────────────────────────
@@ -700,93 +437,28 @@ class RideView(discord.ui.View):
         # Immediate loading state in ephemeral message
         await interaction.response.send_message("⏳ Withdrawing...", ephemeral=True)
 
-        cat_record = await fetchone(
-            "SELECT content_category, ride_date FROM announcements WHERE id=$1",
-            (self.announcement_id,)
-        )
-        content_category = cat_record[0] if cat_record else "F"
-        ride_date = cat_record[1] if cat_record else None
-
         try:
-            from availability import release_driver_from_schedule  # circular import
+            result = await signups.withdraw(
+                interaction.client, self.announcement_id, interaction.user.id, interaction.user
+            )
 
-            # Withdrawing also takes the user off the availability schedule for this
-            # ride, in the same transaction, so no later sync signs them back up.
-            # Done for riders too: someone scheduled to drive may have signed up as
-            # a rider, and leaving the assignment would re-add them as a driver.
-            released_polls = []
-            async with transaction() as conn:
-                entry = await conn.fetchrow(
-                    """
-                    DELETE FROM ride_entries
-                    WHERE user_id=$1 AND announcement_id=$2
-                    RETURNING school, role, seats, phone, info, row_num, after_service
-                    """,
-                    interaction.user.id, self.announcement_id,
-                )
-                if entry:
-                    released_polls = await release_driver_from_schedule(
-                        conn, interaction.user.id, ride_date, content_category
-                    )
-
-            if not entry:
+            if result is None:
                 await interaction.edit_original_response(content="ℹ️ You are not registered for this announcement.")
                 return
 
-            school, role, seats, phone, info, user_count, after_service = entry
-
-            if released_polls:
-                _spawn(_refresh_schedules(interaction.client, released_polls))
-
-            # Wait for Google Sheets response before confirming withdrawal to user.
-            # On the day of the ride a rider's row is kept in the sheet and their
-            # note is set to "WITHDRAWN" instead of clearing the row (coordinators
-            # are already working off the printed sheet by then).
-            same_day_rider_withdrawal = role == "rider" and is_ride_day(ride_date)
-            lag_note = ""
-            if syncs_to_sheets(content_category):
-                sheet_action = mark_withdrawn_in_sheets if same_day_rider_withdrawal else remove_from_sheets
-                google_receipt = await sheet_action(
-                    interaction.user,
-                    self.announcement_id,
-                    school,
-                    role,
-                    seats,
-                    phone,
-                    info,
-                    user_count,
-                    content_category,
-                    after_service
-                )
-
-                lag_note = sheet_lag_note(interaction.client, self.announcement_id, google_receipt)
+            lag_note = "" if result["sheet_synced"] else SHEET_LAG_NOTE
 
             # Edit ephemeral response to confirm successful withdrawal
-            if same_day_rider_withdrawal:
+            if result["same_day"]:
                 await interaction.edit_original_response(content="✅ You have successfully withdrawn. Since the ride is today, your spot on the sheet has been marked **WITHDRAWN**." + lag_note)
             else:
                 await interaction.edit_original_response(content="✅ You have successfully withdrawn and been removed from the ride list." + lag_note)
             await refresh_dashboard_for_announcement(interaction.client, self.announcement_id)
 
-            WITHDRAW_CHANNEL_ID = int(os.getenv("WITHDRAW_CHANNEL_ID"))
-            withdraw_channel = interaction.client.get_channel(WITHDRAW_CHANNEL_ID)
-
-            if withdraw_channel is None:
-                try:
-                    withdraw_channel = await interaction.client.fetch_channel(WITHDRAW_CHANNEL_ID)
-                except Exception:
-                    print("Withdraw channel error.")
-
-            ride_type = ride_type_label(content_category)
-
-            if withdraw_channel and role == "driver":
-                await withdraw_channel.send(
-                    f"{role[:1].upper() + role[1:]} {interaction.user.display_name} from {school} withdrew from {ride_type} rides with {seats} seats."
-                )
-            elif withdraw_channel and role == "rider":
-                await withdraw_channel.send(
-                    f"{role[:1].upper() + role[1:]} {interaction.user.display_name} from {school} withdrew from {ride_type} rides."
-                )
+            await signups.post_withdraw_notice(
+                interaction.client, interaction.user.display_name,
+                result["entry"], result["content_category"],
+            )
 
         except Exception as e:
             print(f"Error during withdrawal: {e}")

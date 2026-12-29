@@ -72,7 +72,7 @@ async def render_dashboard(bot, announcement_id, title, end_at) -> list:
         drivers = data[school]["drivers"]
         riders = data[school]["riders"]
 
-        seat_total = sum(seats for _, seats in drivers)
+        seat_total = sum(seats or 0 for _, seats in drivers)
         rider_count = len(riders)
         status = "✅" if seat_total >= rider_count else "❌"
 
@@ -94,7 +94,7 @@ async def render_dashboard(bot, announcement_id, title, end_at) -> list:
         riders = data[school]["riders"]
 
         driver_lines = (
-            "\n".join(f"🚗 {name} — {seats} seats" for name, seats in drivers)
+            "\n".join(f"🚗 {name} — {seats} seats" if seats else f"🚗 {name} — seats TBD" for name, seats in drivers)
             if drivers else "*None*"
         )
 
@@ -103,7 +103,7 @@ async def render_dashboard(bot, announcement_id, title, end_at) -> list:
             if riders else "*None*"
         )
 
-        seat_total = sum(seats for _, seats in drivers)
+        seat_total = sum(seats or 0 for _, seats in drivers)
         rider_count = len(riders)
         status = "✅" if seat_total >= rider_count else "❌"
 
