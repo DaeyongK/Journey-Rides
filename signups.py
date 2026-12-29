@@ -95,6 +95,15 @@ def spawn(coro):
     task.add_done_callback(_background_tasks.discard)
 
 
+async def _topup_drivers(bot, announcement_id):
+    """Riders outgrew the seats? Pull in more available drivers (availability)."""
+    from availability import topup_for_riders  # circular otherwise, see below
+    try:
+        await topup_for_riders(bot, announcement_id)
+    except Exception as e:
+        print(f"[signups] driver top-up failed for {announcement_id}: {e}")
+
+
 async def _refresh_schedules(bot, poll_ids):
     # Imported here: availability imports views, so a top-level import would be circular
     from availability import refresh_admin_message
@@ -264,6 +273,7 @@ async def register_rider(bot, announcement_id, member, school, phone, info,
             (member.id, phone),
         )
 
+    spawn(_topup_drivers(bot, announcement_id))
     return {"row_num": row_num, "sheet_synced": synced}
 
 
@@ -339,6 +349,8 @@ async def update_entry(bot, announcement_id, member, changes: dict) -> dict:
         )
         synced = sheet_confirmed(bot, announcement_id, receipt) and synced
 
+    if {"seats", "school"} & changes.keys():
+        spawn(_topup_drivers(bot, announcement_id))
     return {"entry": new, "sheet_synced": synced}
 
 
@@ -397,6 +409,8 @@ async def withdraw(bot, announcement_id, user_id, member) -> dict | None:
         )
         synced = sheet_confirmed(bot, announcement_id, receipt)
 
+    if entry["role"] == "driver":
+        spawn(_topup_drivers(bot, announcement_id))
     return {
         "entry": dict(entry),
         "content_category": content_category,

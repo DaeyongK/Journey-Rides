@@ -349,24 +349,24 @@ Your slash commands will sync automatically.
 | /announcement_delete | Permanently delete an announcement | announcement_id:**550e8400-e29b-41d4-a716-446655440000** |
 | /announcement_unschedule | Remove a scheduled announcement | announcement_id:**550e8400-e29b-41d4-a716-446655440000** |
 | /announcement_view | View all announcements and content | (no arguments) |
-| /availability_create | Open a monthly driver-availability poll; posts a dropdown into the availability channel with every Friday PM / Sunday Service date that month, plus the live admin message in the admin channel. Everything after that (assign, view availability, close) is done from that message's buttons — see below. **A month can only be sent once.** | month:**2026-09**<br>exclude:**2026-09-25** (optional)<br>sunday_host:**2026-09-06J, 2026-09-13G** (optional) |
+| /availability_create | Open a monthly driver-availability poll; posts a **Set my availability** form button into each school's availability channel, covering every Friday PM / Sunday Service date that month, plus the live admin message in the admin channel. Drivers are then added to rides automatically as riders sign up — see below. **A month can only be sent once.** | month:**2026-09**<br>exclude:**2026-09-25** (optional)<br>sunday_host:**2026-09-06J, 2026-09-13G** (optional) |
 
 
 ## 🗓 Monthly Driver Availability
 
 Plan a month of driving ahead of time:
 
-1. `/availability_create month:2026-09` posts a dropdown into **each school's own channel** — `AVAILABILITY_CHANNEL_ID_GT` and `AVAILABILITY_CHANNEL_ID_EMORY` (both required). Drivers select **every** date they can drive (re-selecting replaces their previous answer); a driver in the wrong school's channel is turned away. Buttons let a driver review (**📋 My availability**) or wipe (**🗑 Clear**) their picks. A month can only be created once — the poll row is kept permanently. *(GSU does not currently use the monthly availability system — only GT and Emory.)*
+1. `/availability_create month:2026-09` (or **Open a month** on the admin website) posts a message into **each school's own channel** — `AVAILABILITY_CHANNEL_ID_GT` and `AVAILABILITY_CHANNEL_ID_EMORY` (both required). **🗓 Set my availability** opens a checkbox form: one list of Fridays, one of Sundays, pre-ticked with the driver's current answer, plus **Repeat in future months** (*Every Friday* / *Every Sunday*). Repeating days are stored in `driver_recurring` and pre-tick next month's form until the driver unticks them. Saving again replaces the previous answer; a driver in the wrong school's channel is turned away. **📋 My schedule** shows the rides they're driving, their availability and their repeating days; **🗑 Clear** wipes their availability. Messages posted with the old dropdown are swapped to the new buttons automatically at startup. A month can only be created once — the poll row is kept permanently. *(GSU does not currently use the monthly availability system — only GT and Emory.)*
 
    **`sunday_host`** (optional) sets which campus each Sunday service is at, so each school's dropdown only shows the Sundays *its* drivers are needed for. Format: comma-separated `YYYY-MM-DD` + a letter — **`J`** joint service (both schools drive), **`E`** Emory-hosted service (**GT** drives — GT students need rides to Emory), **`G`** GT-hosted service (**Emory** drives). If you use it, list **every** Sunday that month (e.g. `2026-09-06J, 2026-09-13G, 2026-09-20G, 2026-09-27E`). Friday PM dates always go to both schools. Omit `sunday_host` entirely and every date goes to both, as before.
-2. A single **live admin message** is posted to the admin channel for the month, with a row of admin buttons underneath (only members with **Manage Messages** can use them). Until the month is assigned it shows the availability list: per school, a "by ride" list (who's available each date) and a "by driver" list (each driver → their dates). It edits itself in place each time a driver responds (and is re-posted if someone deletes it).
-3. **🚗 Assign drivers** fills each ride up to its **base target** (GT and Emory separately), spreading each driver's total across the month as evenly as their availability allows. The live admin message then switches to the per-school driving schedule and is re-posted at the bottom of the admin channel; from then on it keeps updating in place on late availability and withdrawals. Rides that come in **below target** (including zero) are flagged with their count (e.g. `⚠ 2/6`) in the schedule and the button's reply — but **no "drivers needed" call-out is posted at this stage**. Any already-sent announcement for these rides is updated to match. Once assigned the button reads **Re-assign drivers** and asks for confirmation, because a full recompute replaces the current schedule.
+2. A single **live admin message** is posted to the admin channel for the month, with a row of admin buttons underneath (only members with **Manage Messages** can use them). Until anyone is driving it shows the availability list: per school, a "by ride" list (who's available each date) and a "by driver" list (each driver → their dates). It edits itself in place each time a driver responds (and is re-posted if someone deletes it).
+3. **There is no Assign step.** Nobody is put on a ride until its signup post is out. While signups are open, every rider signup (and every driver withdrawal or seat change) makes the bot check each school on that post: if riders outnumber seats, it adds drivers who marked that date available, picking whoever has driven least this month, until the seats cover the riders. Drivers with no seat count on file count as `DEFAULT_SEATS` (4). Each added driver is signed up on the post, gets a DM, and the admin channel gets a note. Once anyone is driving, the live admin message shows the per-school driving schedule.
 4. **📋 Availability** shows the availability list privately — handy once the admin message has switched to the schedule.
-5. **🔒 Close poll** (asks for confirmation) disables the drivers' dropdowns and the Assign / Close buttons.
+5. **🔒 Close poll** (asks for confirmation) locks the drivers' form. Drivers who already marked a date can still be added as riders sign up.
 
-**Base targets** live in `ASSIGN_TARGETS` in `availability.py`, keyed by `(school, ride_type)` — currently **GT Sunday Service = 10**, **GT Friday PM = 5**, **Emory Sunday Service = 6**, **Emory Friday PM = 3**; anything not listed defaults to **1**. Edit that dict to change them.
+If a driver marks a date **while that ride's signups are already open and short on seats**, they're added straight away and told so in the form's reply.
 
-If a driver submits or updates availability **after** the month is assigned, they're automatically slotted into any of their available rides that are still below target (never removing anyone); they get a DM-style ephemeral note and the admin channel is notified.
+Admins can also put a driver on a ride (or take them off) by hand on the website; hand-placed drivers are signed up when the post goes out, or straight away if it already has.
 
 Views persist across restarts. One poll per month, ever (enforced by a unique index on `availability_polls.month`).
 
@@ -388,8 +388,8 @@ re-run `/announcement_create`.
 The announcement's driver list is reconciled with the schedule whenever:
 
 1. when the announcement sends,
-2. when **🚗 Assign drivers** recomputes the month, and
-3. when late availability tops up a short ride.
+2. when riders outnumber seats and more drivers are pulled in, and
+3. when an admin places or removes a driver on the website.
 
 Each reconcile **adds** assigned drivers who aren't signed up and **withdraws** drivers who were
 auto-added but are no longer assigned. Manually-signed-up drivers are never touched. The admin
@@ -461,10 +461,11 @@ channel, showing the seat/rider counts and the shortfall. Schools that are cover
 ### `availability.py`
 **Monthly driver availability & assignment**
 - Poll / occurrence / entry / assignment DB helpers
-- `plan_assignments` (pure) / `auto_assign` — even-split driver assignment per school
 - Renders the availability list and the driving-schedule embeds
-- `refresh_admin_message` — the one live admin message per poll (availability first, the schedule once assigned), with the `AdminPanelView` buttons (Assign / Availability / Close → `run_assign` / `run_close`)
-- `AvailabilityView` — persistent per-school dropdown (multi-select of ride dates + "My availability" / "Clear" buttons; school-scoped; disabled when the poll closes), re-registered on startup by `restore_views`
+- `refresh_admin_message` — the one live admin message per poll (availability first, the schedule once assigned), with the `AdminPanelView` buttons (Availability / Close → `run_close`)
+- `AvailabilityView` / `AvailabilityModal` — persistent per-school "Set my availability" button that opens the checkbox form (plus "My schedule" / "Clear"; school-scoped; disabled when the poll closes), re-registered on startup by `restore_views`
+- `topup_for_riders` — adds available drivers to an open ride whenever riders outnumber seats; `topup_open_rides` — the same check right after a driver adds availability
+- `open_month` and `admin_*` — shared by the slash command and the admin website (`bot_api.py` `/availability/...`)
 - `AvailabilityCommands` — the `/availability_create` slash command (a cog added in `bot.py`)
 - `prefill_announcement_drivers` / `sync_assignments_to_announcements` — reconcile a sent announcement's driver signups with the current assignments (add + auto-withdraw)
 - `request_drivers_if_short` — per-school "drivers needed" call-out, posted **only** when an announcement closes with driver seats < riders
@@ -556,6 +557,11 @@ The admin website ([journey-rides-web](https://github.com/jshuao/journey-rides-w
 | PATCH | `/weeks/{week_id}` | Weekly series: set the on-site POC (`poc`) or switch Joint/College (`type`, only before anything has posted) |
 | POST | `/weeks/{week_id}/skip` | Cancel a week's posts that haven't gone out; the automation won't recreate it |
 | POST | `/weeks/{week_id}/restore` | Bring a skipped week back |
+| POST | `/availability` | Open a month (`month`, optional `exclude`, `sunday_host`) |
+| POST | `/availability/{poll_id}/close` | Close the month |
+| PUT | `/availability/{poll_id}/entries/{user_id}` | Set a driver's availability for them (`school`, `picks`) |
+| POST | `/availability/{poll_id}/assignments` | Put a driver on a ride by hand |
+| DELETE | `/availability/{poll_id}/assignments/{user_id}?ride_date=&ride_type=` | Take a driver off a ride |
 | POST | `/weekly/run` | Run the weekly automation now |
 
 ### Weekly series

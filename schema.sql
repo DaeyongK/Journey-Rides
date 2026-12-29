@@ -170,6 +170,15 @@ CREATE TABLE IF NOT EXISTS availability_assignments (
     PRIMARY KEY (poll_id, user_id, ride_date, ride_type)
 );
 
+-- "Every Friday" / "Every Sunday": pre-ticks those days in each new month's
+-- availability form until the driver unticks it.
+CREATE TABLE IF NOT EXISTS driver_recurring (
+    user_id BIGINT NOT NULL,
+    ride_type TEXT NOT NULL CHECK (ride_type IN ('F', 'S')),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (user_id, ride_type)
+);
+
 -- ─────────────────────────────────────────────────────────────
 -- Server members (for the admin website, which can't see Discord)
 -- Kept current by the bot: full refresh on startup, then member events.
