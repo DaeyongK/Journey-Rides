@@ -1,3 +1,5 @@
+import asyncio
+import math
 import os
 import uuid
 from collections import defaultdict
@@ -34,19 +36,6 @@ def _school_channel_id(school):
 # school -> channel id (None if not configured)
 AVAILABILITY_CHANNELS = {s: _school_channel_id(s) for s in SCHOOLS}
 
-# Base number of drivers auto-assignment aims to place on each ride, keyed by
-# (school, ride_type) where ride_type is 'F' (Friday PM) or 'S' (Sunday Service).
-# Anything not listed falls back to DEFAULT_ASSIGN_TARGET. These are only a goal —
-# if fewer drivers are available the ride is filled as far as it can be and
-# flagged as short.
-DEFAULT_ASSIGN_TARGET = 1
-ASSIGN_TARGETS = {
-    ("GT", "S"): 10,
-    ("GT", "F"): 5,
-    ("Emory", "S"): 6,
-    ("Emory", "F"): 3,
-}
-
 # Sunday-service host code -> which schools' drivers are needed. A service held on
 # one campus needs the *other* campus's drivers to bring their students over.
 HOST_CODE_SCHOOLS = {
@@ -69,10 +58,6 @@ MAX_OPTIONS = 25
 # ─────────────────────────────────────────────────────────────
 # Small helpers
 # ─────────────────────────────────────────────────────────────
-def assign_target(school, ride_type) -> int:
-    return ASSIGN_TARGETS.get((school, ride_type), DEFAULT_ASSIGN_TARGET)
-
-
 def parse_sunday_hosts(raw: str) -> dict:
     """Parse '2026-09-06J, 2026-09-13G, ...' into {date: [schools]}.
 
@@ -296,10 +281,6 @@ async def get_entries(poll_id, user_id=None):
 # ─────────────────────────────────────────────────────────────
 # DB — assignments
 # ─────────────────────────────────────────────────────────────
-async def clear_assignments(poll_id):
-    await execute("DELETE FROM availability_assignments WHERE poll_id=$1", (poll_id,))
-
-
 async def write_assignments(poll_id, assignments, assigned_by="auto"):
     """assignments: iterable of (user_id, ride_date, ride_type, school)."""
     await executemany(
@@ -333,126 +314,27 @@ async def get_assignments_for_ride(ride_date, ride_type):
 
 
 # ─────────────────────────────────────────────────────────────
-# Assignment
+# DB — recurring days ("Every Friday" / "Every Sunday")
 # ─────────────────────────────────────────────────────────────
-def plan_assignments(occurrences_by_school, entries):
-    """Even-split assignment, as a pure function.
-
-    occurrences_by_school: {school: [(ride_date, ride_type), ...]} in ride order.
-    entries: iterable of (user_id, ride_date, ride_type, school).
-
-    Fills each ride up to its base target (see assign_target); each seat goes to
-    the available driver with the fewest assignments so far, then the fewest
-    dates offered (so limited-availability drivers aren't crowded out), then the
-    lowest user_id.
-
-    Returns (assignments, shortfalls):
-      assignments: [(user_id, ride_date, ride_type, school)]
-      shortfalls:  [(school, ride_date, ride_type, assigned_count, target)]
-    """
-    # school -> (ride_date, ride_type) -> [user_id]
-    avail = {s: defaultdict(list) for s in occurrences_by_school}
-    for user_id, ride_date, ride_type, school in entries:
-        if school in avail:
-            avail[school][(ride_date, ride_type)].append(user_id)
-
-    assignments = []
-    shortfalls = []
-    for school, occurrences in occurrences_by_school.items():
-        counts = defaultdict(int)
-        offered = defaultdict(int)
-        for occ_users in avail[school].values():
-            for user_id in occ_users:
-                offered[user_id] += 1
-
-        for ride_date, ride_type in occurrences:
-            candidates = avail[school].get((ride_date, ride_type), [])
-            target = assign_target(school, ride_type)
-            picked = set()
-            while len(picked) < target and len(picked) < len(candidates):
-                pool = [u for u in candidates if u not in picked]
-                chosen = min(pool, key=lambda u: (counts[u], offered[u], u))
-                picked.add(chosen)
-                counts[chosen] += 1
-                assignments.append((chosen, ride_date, ride_type, school))
-            if len(picked) < target:
-                shortfalls.append((school, ride_date, ride_type, len(picked), target))
-
-    return assignments, shortfalls
+async def get_recurring(user_id) -> set:
+    rows = await fetchall("SELECT ride_type FROM driver_recurring WHERE user_id=$1", (user_id,))
+    return {r["ride_type"] for r in rows}
 
 
-async def auto_assign(poll_id):
-    """Full recompute of the poll's assignments (wipes manual edits). Returns the
-    rides that came in under target — see plan_assignments."""
-    occurrences_by_school = {s: await get_occurrences(poll_id, s) for s in SCHOOLS}
-    entries = await get_entries(poll_id)
-    assignments, shortfalls = plan_assignments(occurrences_by_school, entries)
-    await clear_assignments(poll_id)
-    await write_assignments(poll_id, assignments, assigned_by="auto")
-    return shortfalls
-
-
-async def topup_assignment_for_user(bot, poll_id, user_id, school):
-    """Fold a driver's freshly-submitted availability into an already-assigned
-    schedule: assign them to any occurrence they're available for that is still
-    below its base target (see assign_target) for their school.
-
-    Never unassigns anyone. Safe to call on every availability edit — it's a
-    no-op unless the poll state is 'assigned' and there is a real gap this
-    driver can fill. Syncs any already-sent announcements for the affected rides
-    and posts an admin note. The caller refreshes the admin message.
-
-    Returns the list of (ride_date, ride_type) the driver was newly assigned to.
-    """
-    poll = await get_poll(poll_id)
-    if not poll or poll["state"] != "assigned" or school not in SCHOOLS:
-        return []
-
-    occurrences = await get_occurrences(poll_id, school)
-    user_avail = set(occurrences) & {
-        (d, t) for _, d, t, _ in await get_entries(poll_id, user_id)
-    }
-    if not user_avail:
-        return []
-
-    # Current driver count per occurrence for this school, and which of those
-    # this driver is already on.
-    counts = {occ: 0 for occ in occurrences}
-    mine = set()
-    for uid, ride_date, ride_type, s, _by in await get_assignments(poll_id):
-        occ = (ride_date, ride_type)
-        if s != school or occ not in counts:
-            continue
-        counts[occ] += 1
-        if uid == user_id:
-            mine.add(occ)
-
-    to_add = sorted(
-        occ for occ in user_avail
-        if occ not in mine and counts[occ] < assign_target(school, occ[1])
+async def set_recurring(user_id, ride_types):
+    ride_types = {t for t in ride_types if t in ("F", "S")}
+    await execute(
+        "DELETE FROM driver_recurring WHERE user_id=$1 AND NOT (ride_type = ANY($2::text[]))",
+        (user_id, sorted(ride_types)),
     )
-    if not to_add:
-        return []
-
-    await write_assignments(
-        poll_id, [(user_id, d, t, school) for d, t in to_add], assigned_by="auto-topup"
+    await executemany(
+        "INSERT INTO driver_recurring (user_id, ride_type) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+        [(user_id, t) for t in sorted(ride_types)],
     )
-    for ride_date, ride_type in to_add:
-        try:
-            await sync_assignments_to_announcements(bot, ride_date, ride_type)
-        except Exception as e:
-            print(f"[availability] topup announcement sync failed: {e}")
 
-    who = (await _display_names(bot, [user_id]))[user_id]
-    emoji, _ = SCHOOL_STYLE.get(school, ("", 0))
-    lines = [
-        f"🚗 **{emoji} {school} — late availability auto-assigned**",
-        f"**{who}** added availability after assignment and was placed on:",
-    ]
-    lines += [f"• {occurrence_label(d, t)}" for d, t in to_add]
-    await _send_admin_note(bot, lines)
 
-    return to_add
+# Seats assumed for a driver whose seat count isn't known
+DEFAULT_SEATS = 4
 
 
 async def release_driver_from_schedule(conn, user_id, ride_date, ride_type):
@@ -674,18 +556,138 @@ async def request_drivers_if_short(bot, announcement_id, ride_date, content_cate
     return posted
 
 
+_topup_locks: dict = defaultdict(asyncio.Lock)
+
+
+async def poll_for_ride(ride_date, ride_type):
+    """The availability poll that covers this ride, if any (closed ones too:
+    closing only stops new availability, the schedule stays)."""
+    return await fetchone(
+        """
+        SELECT p.id, p.state FROM availability_polls p
+        JOIN availability_occurrences o ON o.poll_id = p.id
+        WHERE o.ride_date = $1 AND o.ride_type = $2
+        ORDER BY p.created_at DESC LIMIT 1
+        """,
+        (ride_date, ride_type),
+    )
+
+
+async def topup_for_riders(bot, announcement_id) -> list:
+    """While a ride's signups are open: for each school with more riders than
+    driver seats, assign more of the drivers who said they're available (fewest
+    assignments this month first) until the seats cover the riders, register
+    them on the announcement and DM them. Drivers with no seat count on file are
+    assumed to bring DEFAULT_SEATS. Returns [(user_id, school)] added."""
+    ann = await fetchone(
+        "SELECT state, reactable, ride_date, content_category FROM announcements WHERE id=$1",
+        (announcement_id,),
+    )
+    if not ann or ann["state"] != "sent" or not ann["reactable"]:
+        return []
+    ride_date, ride_type = ann["ride_date"], ann["content_category"]
+    if not ride_date or ride_type not in ("F", "S"):
+        return []
+
+    async with _topup_locks[str(announcement_id)]:
+        poll = await poll_for_ride(ride_date, ride_type)
+        if not poll:
+            return []
+        poll_id = poll["id"]
+
+        rows = await fetchall(
+            "SELECT user_id, school, role, seats FROM ride_entries WHERE announcement_id=$1",
+            (announcement_id,),
+        )
+        signed_up = {r["user_id"] for r in rows}
+        riders, seats = defaultdict(int), defaultdict(int)
+        for r in rows:
+            if r["role"] == "rider":
+                riders[r["school"]] += 1
+            elif r["role"] == "driver":
+                seats[r["school"]] += r["seats"] or DEFAULT_SEATS
+
+        assigned_here = {uid for uid, _ in await get_assignments_for_ride(ride_date, ride_type)}
+        load = defaultdict(int)
+        for uid, *_ in await get_assignments(poll_id):
+            load[uid] += 1
+
+        added = []
+        for school in SCHOOLS:
+            short = riders[school] - seats[school]
+            if short <= 0:
+                continue
+            candidates = sorted(
+                (
+                    uid for uid, d, t, sch in await get_entries(poll_id)
+                    if (d, t) == (ride_date, ride_type) and sch == school
+                    and uid not in assigned_here and uid not in signed_up
+                ),
+                key=lambda u: (load[u], u),
+            )
+            for uid in candidates:
+                if short <= 0:
+                    break
+                saved = await fetchone("SELECT seats FROM saved_info WHERE user_id=$1", (uid,))
+                short -= (saved["seats"] if saved and saved["seats"] else DEFAULT_SEATS)
+                added.append((uid, school))
+                assigned_here.add(uid)
+
+        if not added:
+            return []
+        await write_assignments(
+            poll_id, [(uid, ride_date, ride_type, school) for uid, school in added], assigned_by="auto-riders"
+        )
+        await prefill_announcement_drivers(bot, announcement_id, ride_date, ride_type)
+
+    label = occurrence_label(ride_date, ride_type)
+    names = await _display_names(bot, [uid for uid, _ in added])
+    not_reached = []
+    for uid, school in added:
+        try:
+            user = bot.get_user(uid) or await bot.fetch_user(uid)
+            await user.send(
+                f"🚗 More riders signed up for **{label}** than there are seats, so you've been "
+                f"**added as a driver** (you said you were available). It's on the ride's "
+                "signup post now. If you can't make it, press **Withdraw** on that post."
+            )
+        except Exception:
+            not_reached.append(names.get(uid, str(uid)))
+    lines = [f"🚗 **More drivers pulled in · {label}**",
+             "Riders outgrew the seats, so these available drivers were added:"]
+    lines += [f"• {names.get(uid, str(uid))} ({school})" for uid, school in added]
+    if not_reached:
+        lines.append(f"⚠️ Couldn't DM (DMs closed): {', '.join(not_reached)}. Let them know.")
+    await _send_admin_note(bot, lines)
+    await refresh_admin_message(bot, poll_id)
+    return added
+
+
+async def topup_open_rides(bot, user_id, picks) -> list:
+    """A driver just marked (or was given) availability: re-check any ride on
+    those dates whose signups are already open, in case it's short on seats.
+    Returns the (ride_date, ride_type) this driver was added to."""
+    got = []
+    for ride_date, ride_type in sorted(set(picks)):
+        anns = await fetchall(
+            "SELECT id FROM announcements WHERE state='sent' AND reactable=TRUE "
+            "AND ride_date=$1 AND content_category=$2",
+            (ride_date, ride_type),
+        )
+        for a in anns:
+            try:
+                added = await topup_for_riders(bot, a["id"])
+            except Exception as e:
+                print(f"[availability] top-up after availability failed: {e}")
+                continue
+            if any(uid == user_id for uid, _ in added):
+                got.append((ride_date, ride_type))
+    return got
+
+
 # ─────────────────────────────────────────────────────────────
 # Rendering
 # ─────────────────────────────────────────────────────────────
-def _coverage_line(covered: int, total: int) -> str:
-    if total == 0:
-        return "— no ride dates"
-    if covered >= total:
-        return f"🟢 {covered}/{total} rides at target"
-    gaps = total - covered
-    return f"🔴 {covered}/{total} at target · {gaps} short"
-
-
 def _load_bars(load, names) -> str:
     """load: {user_id: count}. Returns a fenced code block of block-bar rows."""
     if not load:
@@ -729,10 +731,8 @@ async def render_availability_embeds(bot, poll_id) -> list:
                 (names.get(uid, str(uid)) for uid, p in by_user.items() if occ in p),
                 key=str.casefold,
             )
-            target = assign_target(school, occ[1])
             ride_lines.append(
-                f"**{occurrence_label(*occ)}** · {len(drivers)} available "
-                f"(target {target}) — "
+                f"**{occurrence_label(*occ)}** · {len(drivers)} available — "
                 + (", ".join(drivers) if drivers else "*nobody*")
             )
 
@@ -768,7 +768,7 @@ async def render_schedule_embeds(bot, poll_id, assignments=None) -> list:
     poll = await get_poll(poll_id)
     if not poll:
         return []
-    month, state = poll["month"], poll["state"]
+    month = poll["month"]
 
     school_occ = {s: await get_occurrences(poll_id, s) for s in SCHOOLS}
     entries = await get_entries(poll_id)
@@ -791,30 +791,22 @@ async def render_schedule_embeds(bot, poll_id, assignments=None) -> list:
         if school in submitted:
             submitted[school].add(user_id)
 
-    target_bits = ", ".join(
-        f"{s} {ride_type_label(t)} ×{n}"
-        for (s, t), n in sorted(ASSIGN_TARGETS.items())
-    )
     summary = discord.Embed(
         title=f"🚗 Driving Schedule · {_month_title(month)}",
         description=(
-            f"Status: **{state}** · drivers auto-assigned toward each ride's base "
-            f"target ({target_bits or 'none set'}; all others ×{DEFAULT_ASSIGN_TARGET}), "
-            "load spread evenly."
+            "Drivers are added to a ride automatically while its signups are open, "
+            "whenever riders outnumber seats, picking from those available that day "
+            "(fewest rides this month first). Admins can also place drivers by hand "
+            "on the website."
         ),
         color=discord.Color.green(),
     )
     for school in SCHOOLS:
-        occ = school_occ[school]
-        covered = sum(
-            1
-            for o in occ
-            if len(assigned[school].get(o, [])) >= assign_target(school, o[1])
-        )
         emoji, _ = SCHOOL_STYLE[school]
+        n = len(load[school])
         summary.add_field(
             name=f"{emoji} {school}",
-            value=f"{_coverage_line(covered, len(occ))}\n**{len(load[school])}** driver{'s' if len(load[school]) != 1 else ''} assigned",
+            value=f"**{len(submitted[school])}** available · **{n}** driving so far",
             inline=True,
         )
 
@@ -828,16 +820,13 @@ async def render_schedule_embeds(bot, poll_id, assignments=None) -> list:
             rows = []
             for (ride_date, ride_type) in school_occ[school]:
                 drivers = assigned[school].get((ride_date, ride_type), [])
-                target = assign_target(school, ride_type)
                 label = f"{fmt_ride_date(ride_date)}"
-                mark = " " if len(drivers) >= target else "⚠"
-                cov = f"{len(drivers)}/{target}"
                 who = (
                     ", ".join(sorted(names.get(u, str(u)) for u in drivers))
                     if drivers
-                    else "NEEDS DRIVERS"
+                    else "—"
                 )
-                rows.append(f"{mark} {label:<12}{cov:<6}{who}")
+                rows.append(f"{label:<12}{len(drivers):<4}{who}")
         schedule_block = "```\n" + "\n".join(rows) + "\n```"
 
         unassigned = sorted(
@@ -851,7 +840,7 @@ async def render_schedule_embeds(bot, poll_id, assignments=None) -> list:
 
         desc = schedule_block + "\n**Driver load**\n" + _load_bars(load[school], names)
         if unassigned:
-            desc += "\n**Available, not assigned:** " + ", ".join(unassigned)
+            desc += "\n**Available, not driving yet:** " + ", ".join(unassigned)
 
         embeds.append(
             discord.Embed(
@@ -878,7 +867,7 @@ async def refresh_admin_message(bot, poll_id, repost=False):
         return None
 
     assignments = await get_assignments(poll_id)
-    if poll["state"] == "assigned" or assignments:
+    if assignments:
         embeds = await render_schedule_embeds(bot, poll_id, assignments)
     else:
         embeds = await render_availability_embeds(bot, poll_id)
@@ -911,45 +900,6 @@ async def refresh_admin_message(bot, poll_id, repost=False):
 # Admin actions (behind the admin message's buttons)
 # Each returns the ephemeral reply to show the admin.
 # ─────────────────────────────────────────────────────────────
-async def run_assign(bot, poll) -> str:
-    """Auto-assign drivers toward each ride's base target (even load), move the
-    schedule to the bottom of the admin channel and sync sent announcements.
-    Full recompute — clears manual edits."""
-    # Re-read: a confirm prompt may have sat open while someone closed the poll.
-    poll = await get_poll(poll["id"])
-    if not poll or poll["state"] == "closed":
-        return "❌ This availability poll is closed."
-    shortfalls = await auto_assign(poll["id"])
-    await set_poll_state(poll["id"], "assigned")
-    await refresh_admin_message(bot, poll["id"], repost=True)
-
-    # Push the new assignments into any already-sent announcements for these rides
-    synced = 0
-    for ride_date, ride_type in await get_occurrences(poll["id"]):
-        synced += await sync_assignments_to_announcements(bot, ride_date, ride_type)
-
-    if shortfalls:
-        lines = "\n".join(
-            f"• {school} — {occurrence_label(d, t)} ({got}/{target})"
-            for school, d, t, got, target in shortfalls
-        )
-        note = (
-            "\n\n**Below the driver target** — not enough availability submitted. "
-            "No call-out is posted now; if a ride actually closes short on seats "
-            f"vs riders, drivers are requested then.\n{lines}"
-        )
-    else:
-        note = "\n\nEvery ride is at its driver target. ✅"
-
-    if synced:
-        note += f"\n\n🔗 Updated **{synced}** already-sent announcement(s) with the new assignments."
-
-    return (
-        f"✅ Auto-assigned drivers for `{poll['month']}` and posted the schedule to the admin channel."
-        f"{note}"
-    )
-
-
 async def run_close(bot, poll) -> str:
     """Close the poll: disable every school's dropdown and the admin message's
     Assign / Close buttons."""
@@ -967,10 +917,7 @@ async def run_close(bot, poll) -> str:
         try:
             msg = await channel.fetch_message(message_id)
             await msg.edit(
-                content=(
-                    f"**🗓 {school} Driver Availability — {poll['month']}**\n"
-                    "🔒 This availability poll is closed."
-                ),
+                content=availability_message_text(school, poll["month"], occurrences, closed=True),
                 view=closed_view,
             )
         except Exception:
@@ -983,41 +930,121 @@ async def run_close(bot, poll) -> str:
 # ─────────────────────────────────────────────────────────────
 # Availability View (persistent, driver-facing, one per school)
 # ─────────────────────────────────────────────────────────────
+RIDE_TYPE_SECTIONS = {"F": "Fridays · PM", "S": "Sundays · Service"}
+
+
+def availability_message_text(school, month, occurrences, closed=False) -> str:
+    if closed:
+        return f"**🗓 {school} Driver Availability — {_month_title(month)}**\n🔒 This availability poll is closed."
+    fridays = ", ".join(fmt_ride_date(d) for d, t in occurrences if t == "F") or "none"
+    sundays = ", ".join(fmt_ride_date(d) for d, t in occurrences if t == "S") or "none"
+    return (
+        f"**🗓 {school} Driver Availability — {_month_title(month)}**\n"
+        "Press **Set my availability** and tick every ride you can drive. "
+        "You can come back and change it any time; saving again replaces your answer.\n\n"
+        f"**Fridays (PM):** {fridays}\n**Sundays (Service):** {sundays}"
+    )
+
+
+class AvailabilityModal(discord.ui.Modal):
+    """Checkbox form: one list per ride type (pre-ticked with the driver's
+    current answer, or their recurring days if they haven't answered yet), and
+    an "Every Friday / Every Sunday" list that carries into future months."""
+
+    def __init__(self, view, occurrences, current: set, recurring: set):
+        super().__init__(title=f"{view.school} availability", timeout=600)
+        self.view_ref = view
+        self.groups = {}
+        answered = bool(current)
+        for ride_type, heading in RIDE_TYPE_SECTIONS.items():
+            dates = [(d, t) for d, t in occurrences if t == ride_type]
+            if not dates:
+                continue
+            group = discord.ui.CheckboxGroup(
+                required=False,
+                min_values=0,
+                max_values=len(dates),
+                options=[
+                    discord.CheckboxGroupOption(
+                        label=fmt_ride_date(d),
+                        value=encode_occurrence(d, t),
+                        default=((d, t) in current) if answered else (t in recurring),
+                    )
+                    for d, t in dates
+                ],
+            )
+            self.groups[ride_type] = group
+            self.add_item(discord.ui.Label(text=heading, description="Tick every date you can drive.", component=group))
+
+        self.repeat = discord.ui.CheckboxGroup(
+            required=False,
+            min_values=0,
+            max_values=2,
+            options=[
+                discord.CheckboxGroupOption(label="Every Friday", value="F", default="F" in recurring),
+                discord.CheckboxGroupOption(label="Every Sunday", value="S", default="S" in recurring),
+            ],
+        )
+        self.add_item(discord.ui.Label(
+            text="Repeat in future months",
+            description="Pre-ticks these days in next month's form. You can still untick any week.",
+            component=self.repeat,
+        ))
+
+    async def on_submit(self, interaction: discord.Interaction):
+        view = self.view_ref
+        if not await view._guard(interaction):
+            return
+        picks = sorted(
+            decode_occurrence(v) for g in self.groups.values() for v in g.values
+        )
+        await replace_entries(view.poll_id, interaction.user.id, view.school, picks)
+        await set_recurring(interaction.user.id, self.repeat.values)
+
+        repeat = " and ".join({"F": "every Friday", "S": "every Sunday"}[t] for t in sorted(self.repeat.values))
+        if picks:
+            lines = "\n".join(f"• {occurrence_label(d, t)}" for d, t in picks)
+            msg = f"✅ Saved. You're available for:\n{lines}"
+        else:
+            msg = "✅ Saved. You're not marked available for any rides this month."
+        if repeat:
+            msg += f"\n\n🔁 Next month's form will start with {repeat} ticked."
+        await interaction.response.send_message(msg, ephemeral=True)
+        await view.after_save(interaction, picks)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception):
+        print(f"[availability] form error: {error}")
+        if not interaction.response.is_done():
+            await interaction.response.send_message("❌ Something went wrong saving that. Try again.", ephemeral=True)
+
+
 class AvailabilityView(discord.ui.View):
+    """Driver-facing, one per school: Set my availability (checkbox form),
+    My schedule, Clear."""
+
     def __init__(self, poll_id, school, occurrences, is_closed: bool):
         super().__init__(timeout=None)
         self.poll_id = str(poll_id)
         self.school = school
         self.occurrences = list(occurrences)[:MAX_OPTIONS]
 
-        # These custom_ids are persisted in already-posted Discord messages —
+        # These custom_ids are persisted in already-posted Discord messages:
         # never change their format.
         suffix = f"{self.poll_id}:{school}"
 
-        options = [
-            discord.SelectOption(
-                label=occurrence_label(ride_date, ride_type),
-                value=encode_occurrence(ride_date, ride_type),
-            )
-            for ride_date, ride_type in self.occurrences
-        ] or [discord.SelectOption(label="No ride dates", value="none")]
-
-        self.select = discord.ui.Select(
-            placeholder="Closed — availability is no longer being collected"
-            if is_closed
-            else f"{school} drivers: select every date you can drive…",
-            min_values=0,
-            max_values=len(options),
-            options=options,
-            custom_id=f"avail:pick:{suffix}",
+        form = discord.ui.Button(
+            label="Closed" if is_closed else "Set my availability",
+            emoji="🗓",
+            style=discord.ButtonStyle.primary,
+            custom_id=f"avail:form:{suffix}",
             disabled=is_closed or not self.occurrences,
         )
-        self.select.callback = self._on_select
-        self.add_item(self.select)
+        form.callback = self._on_form
+        self.add_item(form)
 
         if not is_closed:
             mine = discord.ui.Button(
-                label="My availability",
+                label="My schedule",
                 emoji="📋",
                 style=discord.ButtonStyle.secondary,
                 custom_id=f"avail:mine:{suffix}",
@@ -1060,72 +1087,57 @@ class AvailabilityView(discord.ui.View):
             return False
         return True
 
-    # ──────────────── Callbacks ────────────────
-    async def _on_select(self, interaction: discord.Interaction):
-        if not await self._guard(interaction):
-            return
-
-        picks = sorted(
-            decode_occurrence(v) for v in self.select.values if v != "none"
-        )
-        await replace_entries(self.poll_id, interaction.user.id, self.school, picks)
-
-        if picks:
-            lines = "\n".join(f"• {occurrence_label(d, t)}" for d, t in picks)
-            await interaction.response.send_message(
-                f"✅ Saved your availability for **{self.school}**:\n{lines}",
-                ephemeral=True,
-            )
-        else:
-            await interaction.response.send_message(
-                "✅ Cleared — you have no dates marked for this month.",
-                ephemeral=True,
-            )
-
-        # If the schedule for this month is already assigned, fold this driver
-        # into any dates that are still uncovered or short on drivers.
-        newly_assigned = []
-        if picks:
-            newly_assigned = await topup_assignment_for_user(
-                interaction.client, self.poll_id, interaction.user.id, self.school
-            )
-        if newly_assigned:
-            got = "\n".join(
-                f"• {occurrence_label(d, t)}" for d, t in newly_assigned
-            )
+    async def after_save(self, interaction: discord.Interaction, picks):
+        # A ride on one of these dates may already be open and short on seats
+        added = await topup_open_rides(interaction.client, interaction.user.id, picks) if picks else []
+        if added:
+            got = "\n".join(f"• {occurrence_label(d, t)}" for d, t in added)
             await interaction.followup.send(
-                "🚗 The driving schedule for this month was already set, so "
-                "you've been **assigned to drive** these dates that were short "
-                f"on drivers:\n{got}\n\nMessage an admin if you can't make one.",
+                "🚗 Signups for these rides are already open and short on seats, so you've been "
+                f"**added as a driver**:\n{got}\n\nIf you can't make one, press **Withdraw** on its post.",
                 ephemeral=True,
             )
-
         await refresh_admin_message(interaction.client, self.poll_id)
 
+    # ──────────────── Callbacks ────────────────
+    async def _on_form(self, interaction: discord.Interaction):
+        if not await self._guard(interaction):
+            return
+        current = {(d, t) for _, d, t, _ in await get_entries(self.poll_id, interaction.user.id)}
+        recurring = await get_recurring(interaction.user.id)
+        occurrences = await get_occurrences(self.poll_id, self.school)
+        await interaction.response.send_modal(AvailabilityModal(self, occurrences, current, recurring))
+
     async def _on_mine(self, interaction: discord.Interaction):
-        entries = await get_entries(self.poll_id, interaction.user.id)
+        uid = interaction.user.id
+        entries = await get_entries(self.poll_id, uid)
+        assigned = sorted(
+            (d, t) for u, d, t, _s, _by in await get_assignments(self.poll_id) if u == uid
+        )
+        recurring = await get_recurring(uid)
+        parts = []
+        if assigned:
+            parts.append("🚗 **You're driving:**\n" + "\n".join(f"• {occurrence_label(d, t)}" for d, t in assigned))
         if entries:
-            lines = "\n".join(f"• {occurrence_label(d, t)}" for _, d, t, _ in entries)
-            await interaction.response.send_message(
-                f"📋 Your current availability:\n{lines}", ephemeral=True
-            )
+            parts.append("🗓 **You said you're available:**\n" + "\n".join(
+                f"• {occurrence_label(d, t)}" for _, d, t, _ in entries
+            ))
         else:
-            await interaction.response.send_message(
-                "📋 You haven't marked any availability for this month yet.",
-                ephemeral=True,
-            )
+            parts.append("🗓 You haven't marked any availability for this month yet.")
+        if recurring:
+            parts.append("🔁 Repeating: " + " and ".join(
+                {"F": "every Friday", "S": "every Sunday"}[t] for t in sorted(recurring)
+            ))
+        await interaction.response.send_message("\n\n".join(parts), ephemeral=True)
 
     async def _on_clear(self, interaction: discord.Interaction):
         if not await self._guard(interaction):
             return
         await replace_entries(self.poll_id, interaction.user.id, self.school, [])
-        # Re-render the message so the dropdown drops the caller's highlighted
-        # options (Discord keeps a select's shown selection per-user until the
-        # component is re-sent). The view carries no default options, so this
-        # resets it to "nothing selected".
-        await interaction.response.edit_message(view=self)
-        await interaction.followup.send(
-            "🗑 Cleared your availability for this month.", ephemeral=True
+        await interaction.response.send_message(
+            "🗑 Cleared your availability for this month. (Rides you're already assigned to stay; "
+            "press Withdraw on a ride's post to drop one.)",
+            ephemeral=True,
         )
         await refresh_admin_message(interaction.client, self.poll_id)
 
@@ -1139,17 +1151,13 @@ def _is_admin(interaction: discord.Interaction) -> bool:
 # Admin control panel (persistent, under the admin message)
 # ─────────────────────────────────────────────────────────────
 class AdminPanelView(discord.ui.View):
-    """Assign / Availability / Close buttons. Buttons don't inherit a
+    """Availability / Close buttons. Buttons don't inherit a
     slash command's default_permissions, so every press checks manage_messages."""
 
     def __init__(self, poll_id, state: str):
         super().__init__(timeout=None)
         self.poll_id = str(poll_id)
         closed = state == "closed"
-        self._button(
-            "Re-assign drivers" if state == "assigned" else "Assign drivers",
-            "🚗", discord.ButtonStyle.primary, "assign", self._on_assign, disabled=closed,
-        )
         self._button("Availability", "📋", discord.ButtonStyle.secondary, "availability", self._on_availability)
         self._button("Close poll", "🔒", discord.ButtonStyle.danger, "close", self._on_close, disabled=closed)
 
@@ -1177,26 +1185,6 @@ class AdminPanelView(discord.ui.View):
                 "❌ This availability poll no longer exists.", ephemeral=True
             )
         return poll
-
-    async def _on_assign(self, interaction: discord.Interaction):
-        poll = await self._poll(interaction)
-        if not poll:
-            return
-        if poll["state"] == "closed":
-            await interaction.response.send_message(
-                f"❌ The `{poll['month']}` poll is closed.", ephemeral=True
-            )
-            return
-        if poll["state"] == "assigned":
-            await interaction.response.send_message(
-                f"⚠️ Re-assigning recomputes all of `{poll['month']}` and **replaces the "
-                "current schedule**. Continue?",
-                view=ConfirmView("Re-assign", lambda: run_assign(interaction.client, poll)),
-                ephemeral=True,
-            )
-            return
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        await interaction.followup.send(await run_assign(interaction.client, poll), ephemeral=True)
 
     async def _on_availability(self, interaction: discord.Interaction):
         poll = await self._poll(interaction)
@@ -1262,10 +1250,256 @@ async def restore_views(bot):
         occurrences = await get_occurrences(r["poll_id"], r["school"])
         bot.add_view(AvailabilityView(r["poll_id"], r["school"], occurrences, is_closed=False))
 
+    # Messages posted before the checkbox form still carry the old dropdown:
+    # swap them to the new buttons in place (once; later starts find nothing).
+    from signups import spawn  # circular at import time
+    spawn(_upgrade_old_poll_messages(bot))
+
+
+def _has_old_dropdown(message) -> bool:
+    for row in message.components:
+        for child in getattr(row, "children", []):
+            if (getattr(child, "custom_id", "") or "").startswith("avail:pick:"):
+                return True
+    return False
+
+
+async def _upgrade_old_poll_messages(bot):
+    await bot.wait_until_ready()
+    rows = await fetchall(
+        """
+        SELECT m.poll_id, m.school, m.channel_id, m.message_id, p.month, p.state
+        FROM availability_poll_messages m
+        JOIN availability_polls p ON p.id = m.poll_id
+        """
+    )
+    for r in rows:
+        try:
+            channel = await _channel(bot, r["channel_id"])
+            if channel is None:
+                continue
+            msg = await channel.fetch_message(r["message_id"])
+            if not _has_old_dropdown(msg):
+                continue
+            occurrences = await get_occurrences(r["poll_id"], r["school"])
+            closed = r["state"] == "closed"
+            await msg.edit(
+                content=availability_message_text(r["school"], r["month"], occurrences, closed),
+                view=AvailabilityView(r["poll_id"], r["school"], occurrences, is_closed=closed),
+            )
+            print(f"[availability] upgraded {r['school']} {r['month']} poll message to the checkbox form")
+        except Exception as e:
+            print(f"[availability] couldn't upgrade poll message {r['message_id']}: {e}")
+
+    # Admin messages posted before Assign was removed still show its button:
+    # re-render them in place.
+    for r in await fetchall(
+        "SELECT id FROM availability_polls WHERE admin_message_id IS NOT NULL AND state <> 'closed'"
+    ):
+        try:
+            await refresh_admin_message(bot, r["id"])
+        except Exception as e:
+            print(f"[availability] couldn't refresh admin message for {r['id']}: {e}")
+
     for r in await fetchall(
         "SELECT id, state FROM availability_polls WHERE admin_message_id IS NOT NULL"
     ):
         bot.add_view(AdminPanelView(r["id"], r["state"]))
+
+
+class AvailabilityError(Exception):
+    """A user-facing reason an availability action can't be done."""
+
+    def __init__(self, message, code="invalid", status=400):
+        super().__init__(message)
+        self.message, self.code, self.status = message, code, status
+
+
+async def open_month(bot, month: str, exclude: str = "", sunday_host: str = "") -> dict:
+    """Open a month's availability poll: validate, store the rides and post the
+    form in each school's channel. Used by /availability_create and the website.
+    Raises AvailabilityError with a message for the person asking."""
+    try:
+        parse_month(month)
+    except ValueError:
+        raise AvailabilityError(
+            "❌ Invalid `month`. Use exactly `YYYY-MM` (e.g. 2026-09).")
+
+    existing = await get_poll_by_month(month)
+    if existing:
+        raise AvailabilityError(
+            f"❌ An availability check has already been run for `{month}` (state: {existing['state']}). "
+            "A month can only be sent once. Manage it from the admin channel message or the website.",
+        )
+
+    excluded = set()
+    for token in (t.strip() for t in exclude.split(",")):
+        if not token:
+            continue
+        try:
+            excluded.add(_date.fromisoformat(token))
+        except ValueError:
+            raise AvailabilityError(  # noqa: B904
+                f"❌ Invalid date in `exclude`: `{token}`. Use `YYYY-MM-DD`.")
+
+    occurrences = [o for o in month_ride_dates(month) if o[0] not in excluded]
+    if not occurrences:
+        raise AvailabilityError(
+            "❌ No ride dates left after exclusions.")
+
+    # Per-Sunday host campus -> which schools' drivers are needed.
+    sunday_hosts = {}
+    if sunday_host.strip():
+        try:
+            sunday_hosts = parse_sunday_hosts(sunday_host)
+        except ValueError as e:
+            raise AvailabilityError(f"❌ `sunday_host`: {e}") from None
+        month_sundays = {d for d, t in occurrences if t == "S"}
+        missing = month_sundays - set(sunday_hosts)
+        extra = set(sunday_hosts) - month_sundays
+        if missing or extra:
+            parts = []
+            if missing:
+                parts.append(
+                    "not listed: " + ", ".join(d.isoformat() for d in sorted(missing))
+                )
+            if extra:
+                parts.append(
+                    "not a Sunday this month (or excluded): "
+                    + ", ".join(d.isoformat() for d in sorted(extra))
+                )
+            raise AvailabilityError(
+                "❌ `sunday_host` must list every Sunday service this month, "
+                "exactly once — " + "; ".join(parts),
+            )
+
+    # (date, ride_type, [schools]) — Fridays and unmapped Sundays go to all schools
+    occ_rows = [
+        (d, t, schools_for_occurrence(d, t, sunday_hosts))
+        for d, t in occurrences
+    ]
+
+
+    channels = {}
+    for school in SCHOOLS:
+        ch = await _channel(bot, AVAILABILITY_CHANNELS.get(school))
+        if ch is not None:
+            channels[school] = ch
+    if not channels:
+        raise AvailabilityError(
+            "❌ No availability channels configured. Set `AVAILABILITY_CHANNEL_ID_GT` "
+            "and `AVAILABILITY_CHANNEL_ID_EMORY`."
+        )
+
+    poll_id = await create_poll(month)
+    await add_occurrences(poll_id, occ_rows)
+
+    posted = []
+    for school, channel in channels.items():
+        school_occ = [(d, t) for d, t, sch in occ_rows if school in sch]
+        view = AvailabilityView(poll_id, school, school_occ, is_closed=False)
+        bot.add_view(view)
+        msg = await channel.send(
+            content=availability_message_text(school, month, school_occ), view=view
+        )
+        await add_poll_message(poll_id, school, channel.id, msg.id)
+        posted.append((school, channel))
+
+    await refresh_admin_message(bot, poll_id)
+    return {
+        "poll_id": poll_id,
+        "posted": posted,
+        "missing": [s for s in SCHOOLS if s not in channels],
+        "sunday_hosts": sunday_hosts,
+    }
+
+
+# ─────────────────────────────────────────────────────────────
+# Admin website actions (bot_api.py)
+# ─────────────────────────────────────────────────────────────
+async def _poll_or_404(poll_id, allow_closed=True):
+    poll = await get_poll(poll_id)
+    if not poll:
+        raise AvailabilityError("That availability month doesn't exist.", "not_found", 404)
+    if not allow_closed and poll["state"] == "closed":
+        raise AvailabilityError(f"The {poll['month']} poll is closed.", "closed", 409)
+    return poll
+
+
+def _ride(ride_date, ride_type):
+    try:
+        d = ride_date if isinstance(ride_date, _date) else _date.fromisoformat(str(ride_date))
+    except ValueError:
+        raise AvailabilityError("ride_date must be YYYY-MM-DD.") from None
+    if ride_type not in ("F", "S"):
+        raise AvailabilityError("ride_type must be F or S.")
+    return d, ride_type
+
+
+def _school(school):
+    if school not in SCHOOLS:
+        raise AvailabilityError(f"school must be one of {', '.join(SCHOOLS)}.")
+    return school
+
+
+async def admin_open_month(bot, month, exclude="", sunday_host=""):
+    try:
+        res = await open_month(bot, month, exclude, sunday_host)
+    except AvailabilityError as e:
+        e.message = e.message.removeprefix("❌ ")
+        raise
+    return {"poll_id": res["poll_id"], "missing_channels": res["missing"]}
+
+
+async def admin_close(bot, poll_id):
+    poll = await _poll_or_404(poll_id, allow_closed=False)
+    return {"message": await run_close(bot, poll)}
+
+
+async def admin_set_entries(bot, poll_id, user_id, school, picks):
+    """Replace a driver's availability for the month on their behalf."""
+    await _poll_or_404(poll_id, allow_closed=False)
+    school = _school(school)
+    allowed = set(await get_occurrences(poll_id, school))
+    chosen = set()
+    for p in picks:
+        occ = _ride(p.get("ride_date"), p.get("ride_type"))
+        if occ not in allowed:
+            raise AvailabilityError(
+                f"{occurrence_label(*occ)} isn't a {school} ride this month."
+            )
+        chosen.add(occ)
+    await replace_entries(poll_id, user_id, school, sorted(chosen))
+    added = await topup_open_rides(bot, user_id, chosen) if chosen else []
+    await refresh_admin_message(bot, poll_id)
+    return {"auto_assigned": [encode_occurrence(d, t) for d, t in added]}
+
+
+async def admin_assign(bot, poll_id, user_id, ride_date, ride_type, school, by):
+    await _poll_or_404(poll_id)
+    occ = _ride(ride_date, ride_type)
+    school = _school(school)
+    if occ not in set(await get_occurrences(poll_id, school)):
+        raise AvailabilityError(f"{occurrence_label(*occ)} isn't a {school} ride this month.")
+    await write_assignments(poll_id, [(user_id, *occ, school)], assigned_by=f"web:{by}")
+    synced = await sync_assignments_to_announcements(bot, *occ)
+    await refresh_admin_message(bot, poll_id)
+    return {"synced": synced}
+
+
+async def admin_unassign(bot, poll_id, user_id, ride_date, ride_type):
+    await _poll_or_404(poll_id)
+    occ = _ride(ride_date, ride_type)
+    row = await fetchone(
+        "DELETE FROM availability_assignments "
+        "WHERE poll_id=$1 AND user_id=$2 AND ride_date=$3 AND ride_type=$4 RETURNING 1",
+        (poll_id, user_id, *occ),
+    )
+    if not row:
+        raise AvailabilityError("That driver isn't assigned to this ride.", "not_found", 404)
+    synced = await sync_assignments_to_announcements(bot, *occ)
+    await refresh_admin_message(bot, poll_id)
+    return {"synced": synced}
 
 
 # ═════════════════════════════════════════════════════════════
@@ -1278,12 +1512,12 @@ class AvailabilityCommands(commands.Cog):
 
     # ─────────────────────────────────────────────────────────────
     # Opens a monthly availability poll and posts a driver-facing
-    # dropdown into each school's availability channel.
+    # checkbox form into each school's availability channel.
     # ─────────────────────────────────────────────────────────────
     @app_commands.default_permissions(manage_messages=True)
     @app_commands.command(
         name="availability_create",
-        description="Open a monthly driver-availability poll (a dropdown in each school's channel). Once per month.",
+        description="Open a monthly driver-availability poll (a checkbox form in each school's channel). Once per month.",
     )
     @app_commands.describe(
         month="Month to collect for. 'YYYY-MM', e.g. 2026-09. Every Friday + Sunday that month becomes an option.",
@@ -1297,125 +1531,15 @@ class AvailabilityCommands(commands.Cog):
         exclude: str = "",
         sunday_host: str = "",
     ):
-        try:
-            parse_month(month)
-        except ValueError:
-            await interaction.response.send_message(
-                "❌ Invalid `month`. Use exactly `YYYY-MM` (e.g. 2026-09).", ephemeral=True
-            )
-            return
-
-        existing = await get_poll_by_month(month)
-        if existing:
-            await interaction.response.send_message(
-                f"❌ An availability check has already been run for `{month}` (state: {existing['state']}). "
-                "A month can only be sent once. Use the buttons on its message in the admin channel to view, assign or close it.",
-                ephemeral=True,
-            )
-            return
-
-        excluded = set()
-        for token in (t.strip() for t in exclude.split(",")):
-            if not token:
-                continue
-            try:
-                excluded.add(_date.fromisoformat(token))
-            except ValueError:
-                await interaction.response.send_message(
-                    f"❌ Invalid date in `exclude`: `{token}`. Use `YYYY-MM-DD`.", ephemeral=True
-                )
-                return
-
-        occurrences = [o for o in month_ride_dates(month) if o[0] not in excluded]
-        if not occurrences:
-            await interaction.response.send_message(
-                "❌ No ride dates left after exclusions.", ephemeral=True
-            )
-            return
-
-        # Per-Sunday host campus -> which schools' drivers are needed.
-        sunday_hosts = {}
-        if sunday_host.strip():
-            try:
-                sunday_hosts = parse_sunday_hosts(sunday_host)
-            except ValueError as e:
-                await interaction.response.send_message(
-                    f"❌ `sunday_host`: {e}", ephemeral=True
-                )
-                return
-            month_sundays = {d for d, t in occurrences if t == "S"}
-            missing = month_sundays - set(sunday_hosts)
-            extra = set(sunday_hosts) - month_sundays
-            if missing or extra:
-                parts = []
-                if missing:
-                    parts.append(
-                        "not listed: " + ", ".join(d.isoformat() for d in sorted(missing))
-                    )
-                if extra:
-                    parts.append(
-                        "not a Sunday this month (or excluded): "
-                        + ", ".join(d.isoformat() for d in sorted(extra))
-                    )
-                await interaction.response.send_message(
-                    "❌ `sunday_host` must list every Sunday service this month, "
-                    "exactly once — " + "; ".join(parts),
-                    ephemeral=True,
-                )
-                return
-
-        # (date, ride_type, [schools]) — Fridays and unmapped Sundays go to all schools
-        occ_rows = [
-            (d, t, schools_for_occurrence(d, t, sunday_hosts))
-            for d, t in occurrences
-        ]
-
-        # Resolve each school's channel up front
-        channels = {}
-        for school in SCHOOLS:
-            ch = await _channel(self.bot, AVAILABILITY_CHANNELS.get(school))
-            if ch is not None:
-                channels[school] = ch
-
-        if not channels:
-            await interaction.response.send_message(
-                "❌ No availability channels configured. Set `AVAILABILITY_CHANNEL_ID_GT` "
-                "and `AVAILABILITY_CHANNEL_ID_EMORY`.",
-                ephemeral=True,
-            )
-            return
-
         await interaction.response.defer(ephemeral=True)
+        try:
+            res = await open_month(self.bot, month, exclude, sunday_host)
+        except AvailabilityError as e:
+            await interaction.followup.send(str(e), ephemeral=True)
+            return
 
-        poll_id = await create_poll(month)
-        await add_occurrences(poll_id, occ_rows)
-
-        posted = []
-        for school, channel in channels.items():
-            school_occ = [(d, t) for d, t, sch in occ_rows if school in sch]
-            date_lines = "\n".join(
-                f"• {occurrence_label(d, t)}" for d, t in school_occ
-            )
-            view = AvailabilityView(poll_id, school, school_occ, is_closed=False)
-            self.bot.add_view(view)
-            msg = await channel.send(
-                content=(
-                    f"**🗓 {school} Driver Availability — {month}**\n"
-                    "Select **every** date you're able to drive this month. "
-                    "Re-selecting replaces your previous answer.\n\n"
-                    f"{date_lines}"
-                ),
-                view=view,
-            )
-            await add_poll_message(poll_id, school, channel.id, msg.id)
-            posted.append(f"{school} → {channel.mention}")
-
-        # Live availability display in the admin channel
-        await refresh_admin_message(self.bot, poll_id)
-
-        missing = [s for s in SCHOOLS if s not in channels]
-        note = f"\n⚠️ No channel for: {', '.join(missing)}" if missing else ""
-
+        sunday_hosts = res["sunday_hosts"]
+        note = f"\n⚠️ No channel for: {', '.join(res['missing'])}" if res["missing"] else ""
         host_note = ""
         if sunday_hosts:
             rows = []
@@ -1426,10 +1550,10 @@ class AvailabilityCommands(commands.Cog):
             host_note = "\n\n**Sunday services — drivers needed from:**\n" + "\n".join(rows)
 
         await interaction.followup.send(
-            f"✅ Availability poll created for `{month}` (`{poll_id}`).\n"
-            + "\n".join(posted)
+            f"✅ Availability poll created for `{month}` (`{res['poll_id']}`).\n"
+            + "\n".join(f"{school} → {ch.mention}" for school, ch in res["posted"])
             + "\nA live availability display was posted to the admin channel — use its "
-            "buttons to assign, view availability and close the poll."
+            "buttons (or the website) to assign, view availability and close the poll."
             + host_note
             + note,
             ephemeral=True,

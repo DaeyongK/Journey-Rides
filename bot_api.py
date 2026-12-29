@@ -16,9 +16,11 @@ import uuid
 from aiohttp import web
 
 import announcement_service
+import availability
 import signups
 import weekly
 from announcement_service import AnnouncementError
+from availability import AvailabilityError
 from dashboard import refresh_dashboard_for_announcement
 from db import fetchone
 from exporter import resync_sheet, sheet_reply_ok
@@ -46,7 +48,7 @@ async def _middleware(request, handler):
         return _error(503, "discord_not_ready", "The bot isn't connected to Discord yet.")
     try:
         return await handler(request)
-    except (SignupError, AnnouncementError, WeeklyError) as e:
+    except (SignupError, AnnouncementError, WeeklyError, AvailabilityError) as e:
         return _error(e.status, e.code, e.message)
     except web.HTTPException:
         raise
@@ -296,6 +298,61 @@ async def remove_entry(request):
 
 
 # ─────────────────────────────────────────────────────────────
+# Driver availability (reads go straight to Postgres from the website)
+# ─────────────────────────────────────────────────────────────
+def _poll_id(request) -> uuid.UUID:
+    try:
+        return uuid.UUID(request.match_info["poll_id"])
+    except ValueError:
+        raise AvailabilityError("That availability month doesn't exist.", "not_found", 404)
+
+
+async def open_availability(request):
+    body = await _json(request)
+    result = await availability.admin_open_month(
+        request.app["bot"], str(body.get("month", "")).strip(),
+        str(body.get("exclude") or ""), str(body.get("sunday_host") or ""),
+    )
+    return web.json_response({"ok": True, "poll_id": str(result["poll_id"]),
+                              "missing_channels": result["missing_channels"]}, status=201)
+
+
+async def close_availability(request):
+    return web.json_response({"ok": True, **await availability.admin_close(
+        request.app["bot"], _poll_id(request))})
+
+
+async def set_availability_entries(request):
+    body = await _json(request)
+    picks = body.get("picks")
+    if not isinstance(picks, list) or not all(isinstance(p, dict) for p in picks):
+        raise AvailabilityError("picks must be a list of {ride_date, ride_type}.")
+    result = await availability.admin_set_entries(
+        request.app["bot"], _poll_id(request), _user_id(request.match_info["user_id"]),
+        body.get("school"), picks,
+    )
+    return web.json_response({"ok": True, **result})
+
+
+async def add_assignment(request):
+    body = await _json(request)
+    result = await availability.admin_assign(
+        request.app["bot"], _poll_id(request), _user_id(body.get("user_id")),
+        body.get("ride_date"), body.get("ride_type"), body.get("school"), _admin(request),
+    )
+    return web.json_response({"ok": True, **result}, status=201)
+
+
+async def remove_assignment(request):
+    q = request.query
+    result = await availability.admin_unassign(
+        request.app["bot"], _poll_id(request), _user_id(request.match_info["user_id"]),
+        q.get("ride_date"), q.get("ride_type"),
+    )
+    return web.json_response({"ok": True, **result})
+
+
+# ─────────────────────────────────────────────────────────────
 # Server
 # ─────────────────────────────────────────────────────────────
 def build_app(bot) -> web.Application:
@@ -316,6 +373,11 @@ def build_app(bot) -> web.Application:
         web.post("/weekly/run", run_weekly),
         web.patch("/announcements/{announcement_id}/entries/{user_id}", edit_entry),
         web.delete("/announcements/{announcement_id}/entries/{user_id}", remove_entry),
+        web.post("/availability", open_availability),
+        web.post("/availability/{poll_id}/close", close_availability),
+        web.put("/availability/{poll_id}/entries/{user_id}", set_availability_entries),
+        web.post("/availability/{poll_id}/assignments", add_assignment),
+        web.delete("/availability/{poll_id}/assignments/{user_id}", remove_assignment),
     ])
     return app
 
