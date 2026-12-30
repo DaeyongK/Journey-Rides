@@ -330,3 +330,12 @@ DROP INDEX IF EXISTS idx_ride_entries_announcement;
 DROP INDEX IF EXISTS idx_avail_occurrences_poll;
 DROP INDEX IF EXISTS idx_avail_entries_poll;
 DROP INDEX IF EXISTS idx_avail_assign_poll;
+
+-- A ride cancelled after its post went out keeps the post (marked cancelled,
+-- buttons removed) so people who signed up can see what happened.
+ALTER TABLE announcements
+    ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMPTZ;
+ALTER TABLE announcements
+    ADD COLUMN IF NOT EXISTS cancelled_by TEXT;
+ALTER TABLE announcements
+    ADD COLUMN IF NOT EXISTS cancel_reason TEXT;

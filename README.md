@@ -549,6 +549,7 @@ The admin website ([journey-rides-web](https://github.com/jshuao/journey-rides-w
 | POST | `/announcements/series` | The 3-announcement service series (`/announcement_service`) |
 | PATCH | `/announcements/{id}` | Edit. Scheduled: anything. Open: text, category, close time. Closed: text, category. |
 | POST | `/announcements/{id}/close` | Close signups now |
+| POST | `/announcements/{id}/cancel` | Cancel a ride `{reason?, notify?}`: unscheduled if not posted; otherwise the post is marked cancelled, its buttons removed, and everyone signed up is DM'd |
 | DELETE | `/announcements/{id}` | Unschedule, or delete with its post, dashboard and signups |
 | POST | `/announcements/{id}/resync-sheet` | Rebuild the Sheet tab from the database |
 | POST | `/announcements/{id}/entries` | Add a driver or rider by hand |
@@ -556,6 +557,7 @@ The admin website ([journey-rides-web](https://github.com/jshuao/journey-rides-w
 | DELETE | `/announcements/{id}/entries/{user_id}` | Remove (same as Withdraw) |
 | PATCH | `/weeks/{week_id}` | Weekly series: set the on-site POC (`poc`) or switch Joint/College (`type`, only before anything has posted) |
 | POST | `/weeks/{week_id}/skip` | Cancel a week's posts that haven't gone out; the automation won't recreate it |
+| POST | `/weeks/{week_id}/cancel` | Cancel the week's ride at any stage (skip + cancel anything already posted) |
 | POST | `/weeks/{week_id}/restore` | Bring a skipped week back |
 | POST | `/availability` | Open a month (`month`, optional `exclude`, `sunday_host`) |
 | POST | `/availability/{poll_id}/close` | Close the month |

@@ -136,7 +136,7 @@ async def render_dashboard(bot, announcement_id, title, end_at) -> list:
 async def refresh_dashboard_for_announcement(bot, announcement_id):
     row = await fetchone(
         """
-        SELECT dashboard_message_id, dashboard_page, title, end_at
+        SELECT dashboard_message_id, dashboard_page, title, end_at, cancelled_at
         FROM announcements
         WHERE id=$1
         """,
@@ -145,7 +145,9 @@ async def refresh_dashboard_for_announcement(bot, announcement_id):
     if not row:
         return
 
-    dash_msg_id, page_num, title, end_at = row
+    dash_msg_id, page_num, title, end_at, cancelled_at = row
+    if cancelled_at:
+        title = f"❌ CANCELLED · {title}"[:256]
     if not dash_msg_id:
         return
 

@@ -114,7 +114,7 @@ async def _member_or_name(bot, user_id):
 
 async def _reactable(announcement_id):
     row = await fetchone(
-        "SELECT state, content_category FROM announcements WHERE id=$1 AND reactable=TRUE",
+        "SELECT state, content_category, cancelled_at FROM announcements WHERE id=$1 AND reactable=TRUE",
         (announcement_id,),
     )
     if not row:
@@ -186,6 +186,19 @@ async def skip_week(request):
     return web.json_response({"ok": True, **await weekly.skip_week(_week_id(request))})
 
 
+def _cancel_args(body):
+    notify = body.get("notify", True)
+    if not isinstance(notify, bool):
+        raise AnnouncementError("notify", "notify must be true or false.")
+    return body.get("reason"), notify
+
+
+async def cancel_week(request):
+    reason, notify = _cancel_args(await _json(request))
+    result = await weekly.cancel_week(request.app["bot"], _week_id(request), _admin(request), reason, notify)
+    return web.json_response({"ok": True, **result})
+
+
 async def restore_week(request):
     return web.json_response({"ok": True, **await weekly.restore_week(_week_id(request))})
 
@@ -205,6 +218,14 @@ async def edit_announcement(request):
 async def close_announcement(request):
     await announcement_service.close_now(_announcement_id(request))
     return web.json_response({"ok": True})
+
+
+async def cancel_announcement(request):
+    reason, notify = _cancel_args(await _json(request))
+    result = await announcement_service.cancel(
+        request.app["bot"], _announcement_id(request), _admin(request), reason, notify
+    )
+    return web.json_response({"ok": True, **result})
 
 
 async def delete_announcement(request):
@@ -228,6 +249,8 @@ async def add_entry(request):
     bot = request.app["bot"]
     aid = _announcement_id(request)
     ann = await _reactable(aid)
+    if ann["cancelled_at"]:
+        raise SignupError("cancelled", "This ride was cancelled, so nobody can be added to it.", 409)
     body = await _json(request)
 
     user_id = _user_id(body.get("user_id"))
@@ -365,10 +388,12 @@ def build_app(bot) -> web.Application:
         web.patch("/announcements/{announcement_id}", edit_announcement),
         web.delete("/announcements/{announcement_id}", delete_announcement),
         web.post("/announcements/{announcement_id}/close", close_announcement),
+        web.post("/announcements/{announcement_id}/cancel", cancel_announcement),
         web.post("/announcements/{announcement_id}/resync-sheet", resync),
         web.post("/announcements/{announcement_id}/entries", add_entry),
         web.patch("/weeks/{week_id}", edit_week),
         web.post("/weeks/{week_id}/skip", skip_week),
+        web.post("/weeks/{week_id}/cancel", cancel_week),
         web.post("/weeks/{week_id}/restore", restore_week),
         web.post("/weekly/run", run_weekly),
         web.patch("/announcements/{announcement_id}/entries/{user_id}", edit_entry),
