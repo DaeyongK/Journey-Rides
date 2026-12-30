@@ -1,5 +1,5 @@
 """
-Templates for /announcement_service. One ride_date + type (F / SJ / SC)
+Templates for /announcement_service. One ride_date + type (F / SJ / SC / UR)
 produces three linked announcements: OPEN (signup post), REMINDER, RECAP
 (spreadsheet link). Offsets are in days relative to ride_date.
 """
@@ -139,6 +139,51 @@ SERVICE_TEMPLATES = {
                 "title": "Rides for Joint Sunday Service {date}!",
                 "body": (
                     "Please check to see the rides for this week’s JOINT SERVICE {date}!\n"
+                    "**If you need to drop, request any necessary changes, please text in #rides-logistic\n\n"
+                    "Onsite POC: {poc}\n\n"
+                    f"{SHEET_LINK}"
+                ),
+            },
+        },
+    },
+    "UR": {
+        "label": "Upper Room",
+        "ride_weekday": "Sat",  # Saturday; a Special Events series (weekly.RIDE_WEEKDAY["E"])
+        "content_category": "E",
+        "slots": {
+            "open": {
+                "reactable": True,
+                "send_offset_days": -5, "send_time": "09:00",  # Monday
+                "end_offset_days": -1,  "end_time": "18:00",   # Friday 6 PM
+                "title": "Rides for Upper Room",
+                "body": (
+                    "Rides for Upper Room are now open! Please click "
+                    "“I need a ride” below if you need a ride to Upper Room on {date}!\n\n"
+                    "Onsite POC: {poc}\n\n"
+                    "If you are able to drive, please click “I’m a driver.”\n\n"
+                    "Pick-up Information:\n"
+                    "Emory—\nNo pick-up, Upper Room at Emory\n"
+                    "GT—\nWhere: Student Center Parking Lot\nWhen: 6:30 PM\n"
+                    "GSU—\nWhere: Half-circle in front of University Commons\nWhen: 6:30 PM"
+                ),
+            },
+            "reminder": {
+                "reactable": False,
+                "send_offset_days": -1, "send_time": "09:00",  # Friday
+                "end_offset_days": -1,  "end_time": "18:00",   # Friday 6 PM
+                "title": "Rides for Upper Room Close Tonight!",
+                "body": (
+                    "Rides Requests for Upper Room closes tonight at 6:00 PM!\n"
+                    "Be sure to sign up if you need a ride!!"
+                ),
+            },
+            "recap": {
+                "reactable": False,
+                "send_offset_days": 0, "send_time": "09:00",   # Saturday
+                "end_offset_days": 0,  "end_time": "23:59",    # Saturday night
+                "title": "Rides for Upper Room {date}!",
+                "body": (
+                    "Please check to see the rides for this week's Upper Room {date}!\n"
                     "**If you need to drop, request any necessary changes, please text in #rides-logistic\n\n"
                     "Onsite POC: {poc}\n\n"
                     f"{SHEET_LINK}"

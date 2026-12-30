@@ -221,7 +221,7 @@ CREATE TABLE IF NOT EXISTS ride_pairings (
 -- Editable copies of service_templates.py (seeded from it on startup; edits
 -- from the admin website live here). {date} and {poc} are filled in per week.
 CREATE TABLE IF NOT EXISTS service_templates (
-    type             TEXT NOT NULL CHECK (type IN ('F', 'SJ', 'SC')),
+    type             TEXT NOT NULL CHECK (type IN ('F', 'SJ', 'SC', 'UR')),
     slot             TEXT NOT NULL CHECK (slot IN ('open', 'reminder', 'recap')),
     title            TEXT NOT NULL,
     body             TEXT NOT NULL,
@@ -238,9 +238,9 @@ CREATE TABLE IF NOT EXISTS service_templates (
 -- Per section: is the weekly series created automatically, and (Sunday)
 -- which template it uses by default. Off until turned on from the website.
 CREATE TABLE IF NOT EXISTS weekly_settings (
-    section      TEXT PRIMARY KEY CHECK (section IN ('F', 'S')),
+    section      TEXT PRIMARY KEY CHECK (section IN ('F', 'S', 'E')),
     enabled      BOOLEAN NOT NULL DEFAULT FALSE,
-    default_type TEXT NOT NULL CHECK (default_type IN ('F', 'SJ', 'SC'))
+    default_type TEXT NOT NULL CHECK (default_type IN ('F', 'SJ', 'SC', 'UR'))
 );
 INSERT INTO weekly_settings (section, enabled, default_type) VALUES
     ('F', FALSE, 'F'), ('S', FALSE, 'SC')
@@ -250,9 +250,9 @@ ON CONFLICT (section) DO NOTHING;
 -- A skipped week keeps its row so the automation doesn't recreate it.
 CREATE TABLE IF NOT EXISTS service_weeks (
     id         UUID PRIMARY KEY,
-    section    TEXT NOT NULL CHECK (section IN ('F', 'S')),
+    section    TEXT NOT NULL CHECK (section IN ('F', 'S', 'E')),
     ride_date  DATE NOT NULL,
-    type       TEXT NOT NULL CHECK (type IN ('F', 'SJ', 'SC')),
+    type       TEXT NOT NULL CHECK (type IN ('F', 'SJ', 'SC', 'UR')),
     poc        TEXT,                -- NULL = not set yet (shown as TBD)
     status     TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'skipped')),
     created_by TEXT NOT NULL,       -- 'auto' or who made it
@@ -339,3 +339,23 @@ ALTER TABLE announcements
     ADD COLUMN IF NOT EXISTS cancelled_by TEXT;
 ALTER TABLE announcements
     ADD COLUMN IF NOT EXISTS cancel_reason TEXT;
+
+-- Special Events weekly series (Upper Room, Saturdays): widen the checks on
+-- databases made before it existed, then add its settings row.
+ALTER TABLE service_templates DROP CONSTRAINT IF EXISTS service_templates_type_check;
+ALTER TABLE service_templates ADD CONSTRAINT service_templates_type_check
+    CHECK (type IN ('F', 'SJ', 'SC', 'UR'));
+ALTER TABLE weekly_settings DROP CONSTRAINT IF EXISTS weekly_settings_section_check;
+ALTER TABLE weekly_settings ADD CONSTRAINT weekly_settings_section_check
+    CHECK (section IN ('F', 'S', 'E'));
+ALTER TABLE weekly_settings DROP CONSTRAINT IF EXISTS weekly_settings_default_type_check;
+ALTER TABLE weekly_settings ADD CONSTRAINT weekly_settings_default_type_check
+    CHECK (default_type IN ('F', 'SJ', 'SC', 'UR'));
+ALTER TABLE service_weeks DROP CONSTRAINT IF EXISTS service_weeks_section_check;
+ALTER TABLE service_weeks ADD CONSTRAINT service_weeks_section_check
+    CHECK (section IN ('F', 'S', 'E'));
+ALTER TABLE service_weeks DROP CONSTRAINT IF EXISTS service_weeks_type_check;
+ALTER TABLE service_weeks ADD CONSTRAINT service_weeks_type_check
+    CHECK (type IN ('F', 'SJ', 'SC', 'UR'));
+INSERT INTO weekly_settings (section, enabled, default_type) VALUES ('E', FALSE, 'UR')
+ON CONFLICT (section) DO NOTHING;
