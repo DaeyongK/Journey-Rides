@@ -28,6 +28,7 @@ SERVICE_TYPE_CHOICES = [
     app_commands.Choice(name="Friday Prayer Room", value="F"),
     app_commands.Choice(name="Sunday Joint Service", value="SJ"),
     app_commands.Choice(name="Sunday College Service", value="SC"),
+    app_commands.Choice(name="Upper Room (Saturday)", value="UR"),
 ]
 
 intents = discord.Intents.default()
@@ -423,8 +424,8 @@ async def announcement_view(interaction: discord.Interaction):
     description="Auto-create the 3 linked weekly ride announcements (open/reminder/recap) from one date + type.",
 )
 @app_commands.describe(
-    ride_date="The Friday or Sunday this is for. 'YYYY-MM-DD', e.g. 2026-09-04.",
-    type="F = Friday Prayer Room, SJ = Sunday Joint Service, SC = Sunday College Service.",
+    ride_date="The Friday, Saturday (Upper Room) or Sunday this is for. 'YYYY-MM-DD', e.g. 2026-09-04.",
+    type="F = Friday Prayer Room, SJ = Sunday Joint Service, SC = Sunday College Service, UR = Upper Room.",
     onsite_poc="Name and phone number in one field, e.g. 'Jane Doe, 404-555-1234'.",
 )
 @app_commands.choices(type=SERVICE_TYPE_CHOICES)

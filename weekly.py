@@ -18,10 +18,11 @@ from service_templates import SERVICE_TEMPLATES
 from time_utils import EASTERN, combine_eastern_to_utc, fmt_ride_date, now
 
 SLOTS = ("open", "reminder", "recap")
-SECTION_FOR_TYPE = {"F": "F", "SJ": "S", "SC": "S"}
-TYPES_FOR_SECTION = {"F": ("F",), "S": ("SJ", "SC")}
-RIDE_WEEKDAY = {"F": 4, "S": 6}  # Python weekday(): Friday=4, Sunday=6
-CATEGORY_FOR_SECTION = {"F": "F", "S": "S"}
+# Sections: F = Friday PM, S = Sunday Service, E = Special Events (Upper Room)
+SECTION_FOR_TYPE = {"F": "F", "SJ": "S", "SC": "S", "UR": "E"}
+TYPES_FOR_SECTION = {"F": ("F",), "S": ("SJ", "SC"), "E": ("UR",)}
+RIDE_WEEKDAY = {"F": 4, "S": 6, "E": 5}  # Python weekday(): Friday=4, Saturday=5, Sunday=6
+CATEGORY_FOR_SECTION = {"F": "F", "S": "S", "E": "E"}
 TYPE_LABELS = {t: tpl["label"] for t, tpl in SERVICE_TEMPLATES.items()}
 
 # Create a week's series once its first post is at most this far away
@@ -94,7 +95,7 @@ def _check_type_date(type_, ride_date):
         raise WeeklyError("type", f"Type must be one of: {', '.join(SECTION_FOR_TYPE)}.")
     section = SECTION_FOR_TYPE[type_]
     if ride_date.weekday() != RIDE_WEEKDAY[section]:
-        needed = "Friday" if section == "F" else "Sunday"
+        needed = {"F": "Friday", "S": "Sunday", "E": "Saturday"}[section]
         raise WeeklyError(
             "ride_date", f"{ride_date} is a {ride_date.strftime('%A')}, but {TYPE_LABELS[type_]} must fall on a {needed}."
         )
