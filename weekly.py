@@ -230,11 +230,50 @@ async def skip_week(week_id) -> dict:
     return {"unscheduled": len(removed)}
 
 
+async def cancel_week(bot, week_id, by, reason=None, notify=True) -> dict:
+    """Cancel the week's ride at any point: posts that haven't gone out are
+    unscheduled, posted ones are marked cancelled in Discord (and everyone
+    signed up is messaged). The week stays skipped so it isn't recreated."""
+    import announcement_service  # avoid an import cycle at load time
+
+    reason = announcement_service.clean_reason(reason)
+    await get_week(week_id)
+    result = await skip_week(week_id)
+    posted = await fetchall(
+        """
+        SELECT id FROM announcements
+        WHERE service_week_id=$1 AND state<>'scheduled' AND cancelled_at IS NULL
+        ORDER BY (series_slot='open') DESC, send_at
+        """,
+        (week_id,),
+    )
+    notified, not_reached = 0, []
+    for p in posted:
+        try:
+            r = await announcement_service.cancel(bot, p["id"], by, reason, notify)
+        except announcement_service.AnnouncementError as e:
+            if e.code == "already_cancelled":
+                continue
+            raise
+        notified += r["notified"]
+        not_reached += r["not_reached"]
+    return {"unscheduled": result["unscheduled"], "cancelled": len(posted),
+            "notified": notified, "not_reached": not_reached}
+
+
 async def restore_week(week_id) -> dict:
     """Bring a skipped week back: recreate its missing posts that haven't ended."""
     week = await get_week(week_id)
     if week["status"] != "skipped":
         raise WeeklyError("not_skipped", "This week isn't skipped.", 409)
+    if await fetchone(
+        "SELECT 1 FROM announcements WHERE service_week_id=$1 AND cancelled_at IS NOT NULL", (week_id,)
+    ):
+        raise WeeklyError(
+            "cancelled",
+            "This ride was cancelled after it posted. Delete the cancelled posts first, then restore the week.",
+            409,
+        )
     have = {p["series_slot"] for p in await week_posts(week_id)}
     missing = [slot for slot in SLOTS if slot not in have]
     async with transaction() as conn:
